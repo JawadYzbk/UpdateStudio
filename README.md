@@ -57,13 +57,16 @@ You can also double-click `launch.bat`.
 
 1. Pick the **Project** at the top (or **Open…** a Git repository). Its saved
    settings load automatically.
-2. **Where is it installed?** Choose the install folder. When it holds an
-   Update Studio install, the window shows what is installed (version, commit,
-   date) next to what the package will contain, and the **From** commit is
-   preselected right after the installed commit.
+2. **Which client, and where is it installed?** Pick the **Client** (a deployment
+   target of this project, for example an office or a server; **+ New client**
+   adds one) and its install folder. The window shows what that client last
+   received and preselects **From** right after it (see *Client release history*).
+   When the install folder is on this computer and holds an Update Studio
+   install, its recorded commit is used instead, and the window shows what is
+   installed (version, commit, date) next to what the package will contain.
 3. **What goes in the package?** Adjust the inclusive **From** / **To** commits,
-   or use a shortcut: *After installed*, *After previous release*, *After last
-   package*, *Latest commit only*. The summary lists the commits, changed files,
+   or use a shortcut: *After installed*, *After previous release*, *After
+   client's last release*, *Latest commit only*. The summary lists the commits, changed files,
    new migrations and warnings. The version is read from the repository (see
    below).
 4. **Output:** choose the folder and the switches:
@@ -81,12 +84,29 @@ required services (name, host, port per row) and the health URL and status.
 
 ### Per-project preferences
 
-Every setting above, plus the output folder, the switches and the last end
-commit, is saved per project and restored when the project is opened. They are
+Every setting above, plus the output folder, the switches, the clients and
+their release history, is saved per project and restored when the project is opened. They are
 stored per user, outside the repository, in `%APPDATA%\UpdateStudio\projects.json`
 (a project is keyed by its repository path, and found again through its git
 remote when the folder moves). Set `UPDATE_STUDIO_CONFIG_DIR` to use another
 folder.
+
+### Client release history
+
+Every generated package is recorded for the selected client in the **History**
+tab: date, From → To commits, version, file and migration counts, the output
+path, and a status. Update Studio usually cannot see the client's machine, so
+the status starts as *Generated*; mark it **Installed** or **Failed** once you
+hear back, and add deployment notes or user feedback with **Notes…**. **Delete**
+removes a record, optionally together with its package files on disk.
+
+The client's last release is its newest *Installed* package, or, when none is
+marked, its newest package not marked *Failed*. The next package for that client
+starts right after it, so a failed or never-installed package is not skipped.
+
+Clients and their history are stored with the project's preferences (below).
+Projects saved by earlier versions become a client named *Default* with their
+install folder and last generated package.
 
 ### Version
 

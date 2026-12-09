@@ -7,7 +7,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from project_preferences import PreferencesStore, ProjectSettings, normalize_remote, project_key
+from project_preferences import (
+    PreferencesStore, ProjectSettings, add_client, find_client, last_release, normalize_remote, project_key,
+    release_entry, set_release_status,
+)
 from update_package_gui import (
     DEPLOYMENT_PRESETS,
     build_profile,
@@ -68,7 +71,7 @@ class ProjectPreferencesTest(unittest.TestCase):
             PreferencesStore(path).put(Path(temp) / "two", ProjectSettings(destination="E:\\other"), name="two")
 
             reloaded = PreferencesStore(path)
-            self.assertEqual(reloaded.get(Path(temp) / "one").to_dict(), first.to_dict())
+            self.assertEqual(reloaded.get(Path(temp) / "one").to_dict(), ProjectSettings.from_dict(first.to_dict()).to_dict())
             self.assertEqual(reloaded.get(Path(temp) / "two").destination, "E:\\other")
             self.assertEqual(reloaded.get(Path(temp) / "two").profile, "Laravel")
             self.assertEqual(reloaded.last_project(), str(Path(temp) / "two"))
@@ -132,7 +135,7 @@ class ProjectPreferencesTest(unittest.TestCase):
             path = Path(temp) / "nested" / "projects.json"
             PreferencesStore(path).put(Path(temp) / "repo", ProjectSettings())
             data = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(data["version"], 1)
+            self.assertEqual(data["version"], 2)
             self.assertEqual(len(data["projects"]), 1)
             self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
@@ -170,6 +173,67 @@ class ProjectPreferencesTest(unittest.TestCase):
 
     def test_multi_line_lists_split_on_lines_and_semicolons(self):
         self.assertEqual(parse_lines("a\n b ;c\n\n"), ["a", "b", "c"])
+
+
+class ClientHistoryTest(unittest.TestCase):
+    def test_version_1_project_becomes_a_default_client_with_its_last_package(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "projects.json"
+            path.write_text(json.dumps({"version": 1, "last_project": "", "projects": {project_key("C:/repo"): {
+                "repo": "C:/repo", "name": "repo",
+                "settings": {"destination": "C:/wamp64/www/app", "last_start_commit": "aaa", "last_end_commit": "bbb"},
+            }}}), encoding="utf-8")
+            settings = PreferencesStore(path).get("C:/repo")
+            self.assertEqual(settings.client, "Default")
+            client = find_client(settings, "default")
+            self.assertEqual(client["destination"], "C:/wamp64/www/app")
+            self.assertEqual([(r["start"], r["end"], r["status"]) for r in client["history"]], [("aaa", "bbb", "generated")])
+
+    def test_last_release_prefers_installed_and_skips_failed(self):
+        settings = ProjectSettings()
+        client = add_client(settings, "Office A", "C:\app")
+        self.assertIsNone(last_release(client))
+        first, second, third = release_entry("a", "b"), release_entry("c", "d"), release_entry("e", "f")
+        client["history"] += [first, second, third]
+        self.assertIs(last_release(client), third)  # nothing marked: newest generated
+        set_release_status(first, "installed")
+        self.assertIs(last_release(client), first)  # a known install wins over unconfirmed ones
+        set_release_status(third, "failed")
+        set_release_status(first, "failed")
+        self.assertIs(last_release(client), second)
+        self.assertTrue(first["status_at"])
+        with self.assertRaises(ValueError):
+            set_release_status(first, "bogus")
+
+    def test_clients_and_history_round_trip_with_notes_and_artifacts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "projects.json"
+            settings = ProjectSettings()
+            add_client(settings, "Office A", "C:\a")
+            add_client(settings, "Office B", "D:\b")
+            with self.assertRaises(ValueError):
+                add_client(settings, "office a")
+            release = release_entry("a", "b", "1.9.1", 12, 1, "C:/out/x.exe")
+            release["notes"] = "Users report the dues report loads fine."
+            release["artifacts"] = ["C:/out/x.zip", "C:/out/x.exe"]
+            set_release_status(release, "installed")
+            find_client(settings, "Office B")["history"].append(release)
+            settings.client = "Office B"
+            PreferencesStore(path).put(Path(temp) / "repo", settings)
+
+            reloaded = PreferencesStore(path).get(Path(temp) / "repo")
+            self.assertEqual(reloaded.client, "Office B")
+            self.assertEqual([client["name"] for client in reloaded.clients], ["Office A", "Office B"])
+            self.assertEqual(last_release(find_client(reloaded, "Office B")), release)
+
+    def test_damaged_client_records_are_dropped(self):
+        settings = ProjectSettings.from_dict({"clients": [
+            "text", {"name": ""}, {"name": "A", "history": [{"start": "x"}, {"end": "e", "status": "weird", "files": "n"}]},
+            {"name": "a"},
+        ], "client": "missing"})
+        self.assertEqual([client["name"] for client in settings.clients], ["A"])
+        self.assertEqual(settings.client, "A")
+        self.assertEqual([(r["end"], r["status"], r["files"]) for r in settings.clients[0]["history"]], [("e", "generated", 0)])
 
 
 class GitHelpersTest(unittest.TestCase):

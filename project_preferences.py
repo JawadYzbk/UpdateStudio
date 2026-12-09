@@ -13,7 +13,9 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 
-STORE_VERSION = 1
+STORE_VERSION = 2
+RELEASE_STATUSES = ("generated", "installed", "failed")
+DEFAULT_CLIENT = "Default"
 PROTECTED_MODES = ("preserve_if_exists", "never_overwrite", "never_delete")
 PROTECTED_DEFAULTS = [
     {"path": ".env", "mode": "preserve_if_exists"},
@@ -75,6 +77,9 @@ class ProjectSettings:
     create_exe: bool = True
     last_start_commit: str = ""
     last_end_commit: str = ""
+    # Deployment targets of this project, each {"name", "destination", "history": [release...]}.
+    clients: list[dict] = field(default_factory=list)
+    client: str = ""
 
     @classmethod
     def from_dict(cls, data: dict | None) -> "ProjectSettings":
@@ -115,10 +120,91 @@ class ProjectSettings:
         settings.required_env = [str(name) for name in settings.required_env if str(name).strip()]
         settings.before_commands = [str(command) for command in settings.before_commands if str(command).strip()]
         settings.after_commands = [str(command) for command in settings.after_commands if str(command).strip()]
+        settings.clients = clean_clients(settings.clients)
+        if not settings.clients and (settings.destination or settings.last_end_commit):
+            # Version 1 stores had one destination and the last package per project: they
+            # become the project's first client, so its last release is not forgotten.
+            history = []
+            if settings.last_end_commit:
+                history.append(release_entry(settings.last_start_commit, settings.last_end_commit, created_at=""))
+            settings.clients = [{"name": DEFAULT_CLIENT, "destination": settings.destination, "history": history}]
+        if settings.clients and not find_client(settings, settings.client):
+            settings.client = settings.clients[0]["name"]
         return settings
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def release_entry(start: str, end: str, version: str = "", files: int = 0, migrations: int = 0,
+                  output: str = "", status: str = "generated", created_at: str | None = None) -> dict:
+    return {
+        "created_at": datetime.now().isoformat(timespec="seconds") if created_at is None else created_at,
+        "start": start, "end": end, "version": version, "files": files,
+        "migrations": migrations, "output": output, "status": status,
+        "status_at": "", "notes": "", "artifacts": [],
+    }
+
+
+def clean_clients(clients) -> list[dict]:
+    """Keep well-formed clients (unique names) and releases, dropping anything damaged."""
+    cleaned, names = [], set()
+    for client in clients if isinstance(clients, list) else []:
+        if not isinstance(client, dict) or not str(client.get("name", "")).strip():
+            continue
+        name = str(client["name"]).strip()
+        if name.lower() in names:
+            continue
+        names.add(name.lower())
+        history = []
+        for release in client.get("history") or []:
+            if not isinstance(release, dict) or not release.get("end"):
+                continue
+            entry = release_entry(str(release.get("start", "")), str(release["end"]), created_at=str(release.get("created_at", "")))
+            for key in ("version", "output", "status_at", "notes"):
+                entry[key] = str(release.get(key, ""))
+            entry["artifacts"] = [str(path) for path in release.get("artifacts") or [] if str(path).strip()]
+            for key in ("files", "migrations"):
+                try:
+                    entry[key] = int(release.get(key, 0))
+                except (TypeError, ValueError):
+                    pass
+            entry["status"] = release.get("status") if release.get("status") in RELEASE_STATUSES else "generated"
+            history.append(entry)
+        cleaned.append({"name": name, "destination": str(client.get("destination", "")), "history": history})
+    return cleaned
+
+
+def find_client(settings: ProjectSettings, name: str) -> dict | None:
+    return next((client for client in settings.clients if client["name"].lower() == name.strip().lower()), None)
+
+
+def add_client(settings: ProjectSettings, name: str, destination: str = "") -> dict:
+    name = name.strip()
+    if not name:
+        raise ValueError("A client needs a name.")
+    if find_client(settings, name):
+        raise ValueError(f"A client named '{name}' already exists.")
+    client = {"name": name, "destination": destination, "history": []}
+    settings.clients.append(client)
+    return client
+
+
+def last_release(client: dict | None) -> dict | None:
+    """What the client last received: its newest installed release, else its newest not failed."""
+    history = (client or {}).get("history", [])
+    for wanted in (("installed",), ("installed", "generated")):
+        for release in reversed(history):
+            if release["status"] in wanted:
+                return release
+    return None
+
+
+def set_release_status(release: dict, status: str) -> None:
+    if status not in RELEASE_STATUSES:
+        raise ValueError(f"Unknown release status: {status}")
+    release["status"] = status
+    release["status_at"] = datetime.now().isoformat(timespec="seconds")
 
 
 class PreferencesStore:
@@ -142,7 +228,8 @@ class PreferencesStore:
             return empty
         if not isinstance(data, dict) or not isinstance(data.get("projects"), dict):
             return empty
-        data.setdefault("version", STORE_VERSION)
+        # Version 1 entries are migrated by ProjectSettings.from_dict when read.
+        data["version"] = STORE_VERSION
         data.setdefault("last_project", "")
         return data
 

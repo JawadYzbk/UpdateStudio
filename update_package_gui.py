@@ -16,7 +16,10 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
-from project_preferences import PROTECTED_DEFAULTS, PROTECTED_MODES, PreferencesStore, ProjectSettings
+from project_preferences import (
+    PROTECTED_DEFAULTS, PROTECTED_MODES, PreferencesStore, ProjectSettings,
+    add_client, find_client, last_release, release_entry, set_release_status,
+)
 
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -842,6 +845,7 @@ class UpdatePackageApp(ctk.CTk):
         self._range_ok = False
 
         self.project_var = tk.StringVar()
+        self.client_var = tk.StringVar()
         self.output_var = tk.StringVar()
         self.destination_var = tk.StringVar()
         self.start_var = tk.StringVar()
@@ -902,15 +906,24 @@ class UpdatePackageApp(ctk.CTk):
         form.grid(row=0, column=0, sticky="nsew", padx=(2, 4), pady=(8, 0))
         form.grid_columnconfigure(0, weight=1)
 
-        self._section(form, 0, "1", "Where is it installed?")
+        self._section(form, 0, "1", "Which client, and where is it installed?")
         installed = ctk.CTkFrame(form, fg_color="transparent")
         installed.grid(row=1, column=0, sticky="ew", padx=18)
         installed.grid_columnconfigure(0, weight=1)
+        clients = ctk.CTkFrame(installed, fg_color="transparent")
+        clients.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        clients.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(clients, text="Client", font=font(11, "bold"), text_color=TEXT).grid(row=0, column=0, sticky="w", padx=(0, 12))
+        self.client_combo = ctk.CTkComboBox(clients, variable=self.client_var, values=[], height=36, corner_radius=9, border_color="#D4D4D8", fg_color="#FAFAFA", button_color="#E4E4E7", button_hover_color="#D4D4D8", text_color=TEXT, state="readonly", command=self._client_picked, font=font(11), dropdown_font=font(11))
+        self.client_combo.grid(row=0, column=1, sticky="ew")
+        secondary_button(clients, "+ New client", self.new_client, width=110, height=36).grid(row=0, column=2, padx=(8, 0))
         self.destination_entry = ctk.CTkEntry(installed, textvariable=self.destination_var, placeholder_text="Install folder, for example C:\\laragon\\www\\app", height=36, corner_radius=9, border_color="#D4D4D8", fg_color="#FAFAFA")
-        self.destination_entry.grid(row=0, column=0, sticky="ew")
-        secondary_button(installed, "Browse", self.choose_destination, width=80, height=36).grid(row=0, column=1, padx=(8, 0))
+        self.destination_entry.grid(row=1, column=0, sticky="ew")
+        secondary_button(installed, "Browse", self.choose_destination, width=80, height=36).grid(row=1, column=1, padx=(8, 0))
+        self.client_label = ctk.CTkLabel(installed, text="", font=font(11), text_color=MUTED, anchor="w", justify="left", wraplength=520)
+        self.client_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
         self.installed_label = ctk.CTkLabel(installed, text="", font=font(11), text_color=MUTED, anchor="w", justify="left", wraplength=520)
-        self.installed_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.installed_label.grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
         self._section(form, 2, "2", "What goes in the package?")
         range_box = ctk.CTkFrame(form, fg_color="transparent")
@@ -921,7 +934,7 @@ class UpdatePackageApp(ctk.CTk):
         quick = ctk.CTkFrame(range_box, fg_color="transparent")
         quick.grid(row=2, column=1, columnspan=2, sticky="w", pady=(6, 0))
         self.quick_buttons = {}
-        for key, text in (("installed", "After installed"), ("tag", "After previous release"), ("package", "After last package"), ("latest", "Latest commit only")):
+        for key, text in (("installed", "After installed"), ("tag", "After previous release"), ("package", "After client's last release"), ("latest", "Latest commit only")):
             button = ctk.CTkButton(quick, text=text, command=lambda key=key: self._use_quick_start(key), height=28, width=40, corner_radius=8, fg_color="#F4F4F5", hover_color="#E4E4E7", text_color=ACCENT, text_color_disabled="#A1A1AA", font=font(10, "bold"))
             button.pack(side="left", padx=(0, 6))
             self.quick_buttons[key] = button
@@ -982,8 +995,12 @@ class UpdatePackageApp(ctk.CTk):
         self.tabs = ctk.CTkTabview(side, fg_color="transparent", segmented_button_selected_color=ACCENT, segmented_button_selected_hover_color=ACCENT_HOVER, height=200)
         self.tabs.grid(row=3, column=0, sticky="nsew", padx=12, pady=(0, 6))
         commits_tab = self.tabs.add("Commits")
+        history_tab = self.tabs.add("History")
         log_tab = self.tabs.add("Log")
-        for tab in (commits_tab, log_tab):
+        self.history_list = ctk.CTkScrollableFrame(history_tab, fg_color="#FAFAFA", corner_radius=10)
+        self.history_list.grid(row=0, column=0, sticky="nsew")
+        self.history_list.grid_columnconfigure(0, weight=1)
+        for tab in (commits_tab, history_tab, log_tab):
             tab.grid_columnconfigure(0, weight=1)
             tab.grid_rowconfigure(0, weight=1)
         self.commit_list = ctk.CTkTextbox(commits_tab, corner_radius=10, border_width=0, fg_color="#FAFAFA", text_color=TEXT, font=font(10, family="Consolas"), wrap="none")
@@ -1069,10 +1086,17 @@ class UpdatePackageApp(ctk.CTk):
         if not settings.destination and installed_deployment(repo):
             # The application is installed in its own working folder (local development box).
             settings.destination = str(repo)
+        if not settings.clients:
+            add_client(settings, "Default", settings.destination)
+        client = find_client(settings, settings.client) or settings.clients[0]
+        settings.client = client["name"]
+        settings.destination = client["destination"] or settings.destination
         self.settings = settings
         self._loading = True
         try:
             self.output_var.set(settings.output_dir)
+            self.client_var.set(settings.client)
+            self.client_combo.configure(values=[item["name"] for item in settings.clients])
             self.destination_var.set(settings.destination)
             self.include_build_var.set(not settings.exclude_build)
             self.complete_app_var.set(settings.complete_app)
@@ -1085,6 +1109,7 @@ class UpdatePackageApp(ctk.CTk):
         self._refresh_installed = False
         self.refresh_commits(default_range=True)
         self._show_deployment()
+        self._show_history()
         self.save_preferences()
         self._refresh_projects()
         return True
@@ -1092,6 +1117,9 @@ class UpdatePackageApp(ctk.CTk):
     def _collect_settings(self) -> None:
         self.settings.output_dir = self.output_var.get().strip()
         self.settings.destination = self.destination_var.get().strip()
+        client = self._client()
+        if client is not None:
+            client["destination"] = self.settings.destination
         self.settings.exclude_build = not self.include_build_var.get()
         self.settings.complete_app = self.complete_app_var.get()
         self.settings.extract = self.extract_var.get()
@@ -1141,6 +1169,180 @@ class UpdatePackageApp(ctk.CTk):
             f"Deployment: {settings.profile} recipe{f' + {extra} extra command(s)' if extra else ''} · {language} installer · "
             f"{len(settings.protected_paths)} protected path(s) · {services} service check(s) · {health}"
         ))
+
+    # ----- clients and release history ----------------------------------------------------
+
+    def _client(self) -> dict | None:
+        return find_client(self.settings, self.settings.client) if self.settings.client else None
+
+    def _client_base(self) -> str:
+        """End commit of what the current client last received (see ``last_release``)."""
+        return resolve_commit(self.repo, (last_release(self._client()) or {}).get("end", "")) if self.repo else ""
+
+    def _client_picked(self, name: str) -> None:
+        if not self.repo or name == self.settings.client:
+            return
+        self._collect_settings()
+        client = find_client(self.settings, name)
+        if client is None:
+            return
+        self.settings.client = client["name"]
+        self._loading = True
+        try:
+            self.destination_var.set(client["destination"])
+        finally:
+            self._loading = False
+        self.installed = installed_deployment(client["destination"])
+        self.save_preferences()
+        self._show_history()
+        self.refresh_commits(default_range=True)
+        self._schedule_summary()
+
+    def new_client(self) -> None:
+        if not self.repo:
+            messagebox.showinfo("Open a project", "Open a Git repository first.")
+            return
+        name = ctk.CTkInputDialog(title="New client", text="Client name (for example the office or server it runs on):").get_input()
+        if not name or not name.strip():
+            return
+        self._collect_settings()
+        try:
+            client = add_client(self.settings, name)
+        except ValueError as error:
+            messagebox.showwarning("New client", str(error))
+            return
+        self.client_combo.configure(values=[item["name"] for item in self.settings.clients])
+        self.client_var.set(client["name"])
+        self.settings.client = ""
+        self._client_picked(client["name"])
+
+    def _show_client(self) -> None:
+        client = self._client()
+        release = last_release(client)
+        if not client:
+            self.client_label.configure(text="", text_color=MUTED)
+        elif not release:
+            self.client_label.configure(text=f"No release recorded for {client['name']} yet.", text_color=MUTED)
+        else:
+            state = {"installed": "installed", "generated": "generated (not marked installed yet)"}[release["status"]]
+            when = (release.get("status_at") if release["status"] == "installed" else release.get("created_at")) or "earlier"
+            self.client_label.configure(
+                text=f"Last release to {client['name']}: {release.get('version') or '?'} "
+                     f"({release['start'][:8]} → {release['end'][:8]}), {state} · {str(when)[:16].replace('T', ' ')}",
+                text_color=GOOD if release["status"] == "installed" else WARN,
+            )
+
+    def _show_history(self) -> None:
+        for widget in self.history_list.winfo_children():
+            widget.destroy()
+        client = self._client()
+        history = (client or {}).get("history", [])
+        self._show_client()
+        if not history:
+            ctk.CTkLabel(self.history_list, text="Packages generated for this client are listed here.", font=font(10), text_color=FAINT).grid(row=0, column=0, sticky="w", padx=8, pady=8)
+            return
+        colors = {"installed": GOOD, "failed": BAD, "generated": WARN}
+        for row, index in enumerate(reversed(range(len(history)))):
+            release = history[index]
+            card = ctk.CTkFrame(self.history_list, fg_color=CARD, corner_radius=10, border_width=1, border_color=BORDER)
+            card.grid(row=row, column=0, sticky="ew", padx=2, pady=3)
+            card.grid_columnconfigure(0, weight=1)
+            created = str(release.get("created_at", ""))[:16].replace("T", " ") or "before history"
+            ctk.CTkLabel(card, text=f"{release.get('version') or '?'}   {release['start'][:8]} → {release['end'][:8]}   {created}", font=font(11, "bold"), text_color=INK, anchor="w").grid(row=0, column=0, sticky="w", padx=10, pady=(6, 0))
+            status = release["status"].capitalize()
+            if release.get("status_at") and release["status"] != "generated":
+                status += f" {release['status_at'][:16].replace('T', ' ')}"
+            details = f"{status}   ·   {release.get('files', 0)} file(s)   ·   {release.get('migrations', 0)} migration(s)"
+            ctk.CTkLabel(card, text=details, font=font(10), text_color=colors[release["status"]], anchor="w").grid(row=1, column=0, sticky="w", padx=10)
+            if release.get("notes"):
+                ctk.CTkLabel(card, text=release["notes"], font=font(10), text_color=TEXT, anchor="w", justify="left", wraplength=360).grid(row=2, column=0, sticky="w", padx=10)
+            if release.get("output"):
+                ctk.CTkLabel(card, text=release["output"], font=font(9, family="Consolas"), text_color=FAINT, anchor="w").grid(row=3, column=0, sticky="w", padx=10)
+            buttons = ctk.CTkFrame(card, fg_color="transparent")
+            buttons.grid(row=4, column=0, sticky="w", padx=6, pady=(2, 6))
+            for text, command, color in (
+                ("Installed", lambda i=index: self._mark_release(i, "installed"), GOOD),
+                ("Failed", lambda i=index: self._mark_release(i, "failed"), BAD),
+                ("Notes…", lambda i=index: self._edit_release_notes(i), ACCENT),
+                ("Delete", lambda i=index: self._delete_release(i), BAD),
+            ):
+                ctk.CTkButton(buttons, text=text, command=command, width=40, height=24, corner_radius=7, fg_color="#F4F4F5", hover_color="#E4E4E7", text_color=color, font=font(10, "bold")).pack(side="left", padx=(0, 4))
+
+    def _history_changed(self) -> None:
+        self.save_preferences()
+        self._show_history()
+        self._schedule_summary()
+
+    def _mark_release(self, index: int, status: str) -> None:
+        set_release_status(self._client()["history"][index], status)
+        self._history_changed()
+        end = self._selected(self.end_var)
+        if end:
+            # The client's base changed: start the next package right after it.
+            start = self._default_start(end)
+            if self._label_for(start):
+                self.start_var.set(self._label_for(start))
+
+    def _edit_release_notes(self, index: int) -> None:
+        release = self._client()["history"][index]
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Release notes and feedback")
+        dialog.geometry("520x320")
+        dialog.configure(fg_color=BG)
+        dialog.transient(self)
+        ctk.CTkLabel(dialog, text=f"{release.get('version') or '?'}  ({release['start'][:8]} → {release['end'][:8]})", font=font(13, "bold"), text_color=INK).pack(anchor="w", padx=18, pady=(14, 2))
+        ctk.CTkLabel(dialog, text="How did the deployment go? Feedback from users, problems, follow-ups.", font=font(10), text_color=MUTED).pack(anchor="w", padx=18)
+        box = ctk.CTkTextbox(dialog, corner_radius=9, border_width=1, border_color="#D4D4D8", fg_color="#FAFAFA", font=font(11), wrap="word")
+        box.pack(fill="both", expand=True, padx=18, pady=8)
+        box.insert("1.0", release.get("notes", ""))
+
+        def save() -> None:
+            release["notes"] = box.get("1.0", "end").strip()
+            dialog.destroy()
+            self._history_changed()
+
+        actions = ctk.CTkFrame(dialog, fg_color="transparent")
+        actions.pack(fill="x", padx=18, pady=(0, 14))
+        ctk.CTkButton(actions, text="Save", command=save, height=34, fg_color=ACCENT, hover_color=ACCENT_HOVER, font=font(11, "bold")).pack(side="right")
+        secondary_button(actions, "Cancel", dialog.destroy).pack(side="right", padx=8)
+        dialog.after(50, lambda: (dialog.lift(), dialog.focus_force(), box.focus_set()))
+
+    def _delete_release(self, index: int) -> None:
+        history = self._client()["history"]
+        release = history[index]
+        artifacts = [Path(path) for path in release.get("artifacts", []) if Path(path).exists()]
+        question = f"Delete the record of {release.get('version') or '?'} ({release['start'][:8]} → {release['end'][:8]})?"
+        if artifacts:
+            answer = messagebox.askyesnocancel(
+                "Delete release",
+                f"{question}\n\nAlso delete its package files from disk?\n" + "\n".join(str(path) for path in artifacts)
+                + "\n\nYes: record and files.   No: record only.   Cancel: keep both.",
+            )
+            if answer is None:
+                return
+        else:
+            if not messagebox.askyesno("Delete release", question):
+                return
+            answer = False
+        failed = []
+        if answer:
+            for path in artifacts:
+                try:
+                    shutil.rmtree(path) if path.is_dir() else path.unlink()
+                except OSError as error:
+                    failed.append(f"{path}: {error}")
+        del history[index]
+        self._history_changed()
+        if failed:
+            messagebox.showwarning("Some files were not deleted", "\n".join(failed))
+
+    def _record_release(self, release: dict) -> None:
+        client = self._client()
+        if client is None:
+            client = add_client(self.settings, "Default", self.destination_var.get().strip())
+            self.settings.client = client["name"]
+        client["history"].append(release)
+        self._show_history()
 
     def _on_close(self) -> None:
         self.save_preferences()
@@ -1205,7 +1407,7 @@ class UpdatePackageApp(ctk.CTk):
         return {
             "installed": end if installed == end else commit_after(self.repo, installed, end),
             "tag": commit_after(self.repo, tag, end) if tag else "",
-            "package": commit_after(self.repo, self.settings.last_end_commit, end),
+            "package": end if self._client_base() == end else commit_after(self.repo, self._client_base(), end),
             "latest": end,
             "_tag": tag,
         }
@@ -1213,7 +1415,7 @@ class UpdatePackageApp(ctk.CTk):
     def _default_start(self, end: str) -> str:
         """Start right after what is installed, else right after the last package made."""
         candidates = self._quick_start_candidates(end)
-        for key in ("installed", "package"):
+        for key in ("installed", "package") if self.installed else ("package",):
             if candidates[key] and self._label_for(candidates[key]):
                 return candidates[key]
         return ""
@@ -1241,6 +1443,7 @@ class UpdatePackageApp(ctk.CTk):
             self._refresh_installed = False
             self.installed = installed_deployment(self.destination_var.get())
         self._show_installed()
+        self._show_client()
         start, end = self._selected(self.start_var), self._selected(self.end_var)
         if not start or not end:
             return
@@ -1388,6 +1591,7 @@ class UpdatePackageApp(ctk.CTk):
             changes = change_details(repo, start, end)
             self._append_log(f"Detected {len(migrations)} new migrations and {len(dependencies)} dependency manifests")
             lines = [f"ZIP: {zip_path}", f"Files: {count}"]
+            artifacts = [str(path) for path in (zip_path, folder_path, deleted_path) if path]
             if folder_path:
                 lines.append(f"Folder: {folder_path}")
             if deleted_path:
@@ -1400,17 +1604,21 @@ class UpdatePackageApp(ctk.CTk):
                 )
                 self._append_log("Updater EXE created")
                 lines.append(f"Auto-updater: {exe}")
+                artifacts.append(str(exe))
             if migrations:
                 lines.append(f"Migrations: {len(migrations)}")
             lines.extend(f"Warning: {warning}" for warning in warnings)
-            self.after(0, self._show_success, "\n".join(lines), repo, start, end)
+            release = release_entry(start, end, version, count, len(migrations), artifacts[-1])
+            release["artifacts"] = artifacts
+            self.after(0, self._show_success, "\n".join(lines), repo, start, end, release)
         except Exception as error:
             self.after(0, self._show_error, str(error))
 
-    def _show_success(self, result: str, repo: Path, start: str, end: str) -> None:
+    def _show_success(self, result: str, repo: Path, start: str, end: str, release: dict) -> None:
         if self.repo == repo:
             self.settings.last_start_commit = start
             self.settings.last_end_commit = end
+            self._record_release(release)
             self.save_preferences()
         self._append_log_line("Generation completed")
         self._append_log_line("")
@@ -1419,7 +1627,8 @@ class UpdatePackageApp(ctk.CTk):
         self.status_var.set("Package created and verified")
         self.generate_button.configure(state="normal", text="Generate release")
         self._schedule_summary()
-        messagebox.showinfo("Done", "Update package created successfully.")
+        client = self.settings.client or "the client"
+        messagebox.showinfo("Done", f"Update package created successfully.\n\nIt is recorded in the History tab for {client}. Mark it Installed or Failed there once you hear back.")
 
     def _reset_log(self) -> None:
         self.result.configure(state="normal")
