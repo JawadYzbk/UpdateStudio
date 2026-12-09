@@ -257,6 +257,34 @@ def update_env_version(installation: Path, version: str, variable: str = "APP_VE
     return changed
 
 
+def clear_laravel_bootstrap_cache(installation: Path) -> list[str]:
+    """Delete Laravel's cached bootstrap files (config, services, packages, routes, events).
+
+    When config is cached, Laravel 11 takes ``app.providers`` from ``bootstrap/cache/config.php``
+    instead of ``bootstrap/providers.php``. A package that deletes a service provider then crashes
+    every artisan command (``migrate`` included) with "include(...): Failed to open stream" until
+    the cache is gone, and ``php artisan optimize:clear`` cannot help because it boots the same
+    way. Plain file deletion does not boot Laravel; the app then runs uncached (and rebuilds
+    packages.php / services.php by itself) until ``php artisan optimize`` runs again.
+    """
+    cache = installation / "bootstrap" / "cache"
+    removed = []
+    if cache.is_dir():
+        for path in sorted(cache.glob("*.php")):
+            if path.is_file():
+                path.unlink()
+                removed.append(path.name)
+    return removed
+
+
+MIGRATIONS_STARTED = re.compile(r"Running migrations|Migrating:|Migrated:|Migration table created|\.\s*(?:[\d.]+\s*m?s\s+)?(?:DONE|FAIL)\b")
+
+
+def migrations_started(output: str) -> bool:
+    """Whether ``php artisan migrate`` output shows it reached the database (not a boot crash)."""
+    return bool(MIGRATIONS_STARTED.search(output))
+
+
 def run_command(command: str, installation: Path, log: DeploymentLog) -> None:
     log.add(f"Running: {command}")
     process = subprocess.Popen(
@@ -272,10 +300,11 @@ def run_command(command: str, installation: Path, log: DeploymentLog) -> None:
     )
     output = []
     assert process.stdout is not None
-    for line in process.stdout:
-        if line.strip():
-            output.append(line.rstrip())
-            log.add(line.rstrip())
+    with process.stdout:
+        for line in process.stdout:
+            if line.strip():
+                output.append(line.rstrip())
+                log.add(line.rstrip())
     if process.wait():
         raise DeploymentError(f"Command failed ({process.returncode}): {command}\n" + "\n".join(output))
 
@@ -537,13 +566,22 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
             log.add(f"Updated {version_variable} to {manifest['version']}")
         else:
             log.add(f"{version_variable} is not present in .env; skipped")
+        if profile_for(manifest).get("laravel"):
+            removed = clear_laravel_bootstrap_cache(installation)
+            log.add(f"Cleared cached bootstrap files: {', '.join(removed)}" if removed else "No cached bootstrap files to clear")
         for command in profile_for(manifest).get("after_commands", []):
-            if "artisan migrate" in command.lower():
-                database_applied = True
-            run_command(command, installation, log)
+            migrate = "artisan migrate" in command.lower()
+            try:
+                run_command(command, installation, log)
+            except DeploymentError as error:
+                # Only a migrate that reached the database counts; one that crashed while
+                # booting Laravel changed nothing.
+                database_applied = database_applied or (migrate and migrations_started(str(error)))
+                raise
             if "artisan up" in command.lower():
                 maintenance_enabled = False
-            if "artisan migrate" in command.lower():
+            if migrate:
+                database_applied = True
                 log.add(f"{len(manifest.get('migrations', []))} migrations applied")
         health_check(profile_for(manifest), log)
         write_deployment_metadata(installation, manifest)
@@ -567,6 +605,8 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
             error.database_applied = database_applied
             if database_applied:
                 error.args = (f"{error}\n\nFiles rolled back successfully. Database migrations were already applied; manual database review may be required.",)
+            elif backup:
+                error.args = (f"{error}\n\nFiles rolled back successfully. No database migrations were run.",)
             raise
         raise DeploymentError(str(error), database_applied) from error
 

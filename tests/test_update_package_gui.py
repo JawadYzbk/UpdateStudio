@@ -15,6 +15,7 @@ from updater_runtime import (
     deployment_summary,
     deploy_update,
     installer_text,
+    migrations_started,
     rollback_from,
     validate_environment,
 )
@@ -432,6 +433,100 @@ class UpdatePackageGuiTest(unittest.TestCase):
                 self.assertLess(clear, optimize)
                 self.assertLess(optimize, commands.index("php artisan up"))
                 self.assertGreater(optimize, commands.index("php artisan migrate --force"))
+
+
+FAKE_ARTISAN = """
+import sys
+from pathlib import Path
+mode = Path("artisan-mode.txt").read_text().strip()
+if mode == "stale-cache" and Path("bootstrap/cache/config.php").exists():
+    mode = "boot-crash"
+if mode == "boot-crash":
+    print("include(vendor/composer/../../app/Providers/ReleaseNotesServiceProvider.php): Failed to open stream: No such file or directory")
+    sys.exit(1)
+print("   INFO  Running migrations.")
+if mode == "partial":
+    print("  2026_12_01_000000_create_things_table ........ 3.10ms FAIL")
+    sys.exit(1)
+print("  2026_12_01_000000_create_things_table ........ 3.10ms DONE")
+"""
+
+
+class LaravelDeploymentTest(unittest.TestCase):
+    def deploy(self, mode: str, laravel: bool = True):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        installation = root / "app"
+        cache = installation / "bootstrap" / "cache"
+        cache.mkdir(parents=True)
+        for name in ("config.php", "services.php", "packages.php", "routes-v7.php", "events.php"):
+            (cache / name).write_text("<?php return [];", encoding="utf-8")
+        (cache / ".gitignore").write_text("*\n!.gitignore\n", encoding="utf-8")
+        (installation / "artisan").write_text(FAKE_ARTISAN, encoding="utf-8")
+        (installation / "artisan-mode.txt").write_text(mode, encoding="utf-8")
+        (installation / "app.txt").write_text("before", encoding="utf-8")
+        payload = root / "payload.zip"
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("app.txt", "after")
+        manifest = {
+            "package_id": f"laravel-{mode}",
+            "included": ["app.txt"],
+            "deleted": [],
+            "migrations": ["database/migrations/2026_12_01_000000_create_things_table.php"],
+            "profile": {
+                "laravel": laravel,
+                "before_commands": [],
+                "after_commands": [f'"{sys.executable}" artisan migrate --force'],
+            },
+        }
+        progress = []
+        try:
+            deploy_update(installation, payload, manifest, progress.append)
+            return installation, None, progress
+        except DeploymentError as error:
+            return installation, error, progress
+
+    def test_stale_bootstrap_cache_is_deleted_before_artisan_runs(self):
+        installation, error, progress = self.deploy("stale-cache")
+
+        self.assertIsNone(error)
+        cache = installation / "bootstrap" / "cache"
+        self.assertEqual(sorted(path.name for path in cache.iterdir()), [".gitignore"])
+        self.assertTrue(any("Cleared cached bootstrap files" in line for line in progress))
+        self.assertEqual((installation / "app.txt").read_text(encoding="utf-8"), "after")
+
+    def test_non_laravel_profiles_leave_bootstrap_cache_alone(self):
+        installation, error, _ = self.deploy("ok", laravel=False)
+
+        self.assertIsNone(error)
+        self.assertTrue((installation / "bootstrap" / "cache" / "config.php").is_file())
+
+    def test_migrate_that_crashes_while_booting_does_not_claim_database_changes(self):
+        installation, error, progress = self.deploy("boot-crash")
+
+        self.assertIsNotNone(error)
+        self.assertFalse(error.database_applied)
+        self.assertNotIn("already applied", str(error))
+        self.assertIn("No database migrations were run", str(error))
+        self.assertFalse(any("manual database review" in line for line in progress))
+        self.assertEqual((installation / "app.txt").read_text(encoding="utf-8"), "before")
+        self.assertFalse((installation / ".update_backups" / "laravel-boot-crash").exists())
+
+    def test_migrate_that_fails_midway_reports_database_review(self):
+        installation, error, _ = self.deploy("partial")
+
+        self.assertIsNotNone(error)
+        self.assertTrue(error.database_applied)
+        self.assertIn("manual database review may be required", str(error))
+        self.assertEqual((installation / "app.txt").read_text(encoding="utf-8"), "before")
+
+    def test_migration_output_detection(self):
+        self.assertTrue(migrations_started("   INFO  Running migrations.\n"))
+        self.assertTrue(migrations_started("  2026_create_x ........ 12.5ms DONE"))
+        self.assertTrue(migrations_started("Migrating: 2019_create_users"))
+        self.assertFalse(migrations_started("include(app/Providers/X.php): Failed to open stream"))
+        self.assertFalse(migrations_started("   INFO  Nothing to migrate."))
 
 
 if __name__ == "__main__":

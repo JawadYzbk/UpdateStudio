@@ -122,7 +122,19 @@ The recipe enters maintenance mode when applicable, installs files, runs
 dependency and migration commands, rebuilds caches, exits maintenance, and
 performs the health check. Any failure restores application files. Database
 migrations are never automatically reversed; the failure and deployment log
-warn when manual database review may be required.
+warn when manual database review may be required. That warning appears only
+when `php artisan migrate` actually reached the database; a migrate that
+crashes while Laravel boots reports that no migrations were run.
+
+For the Laravel recipes, the updater deletes Laravel's cached bootstrap files
+(`bootstrap/cache/*.php`: config, services, packages, routes, events) right
+after installing the files and before any artisan command runs. With a cached
+config, Laravel reads its service providers from the cache instead of
+`bootstrap/providers.php`, so an update that removes a provider would otherwise
+crash every artisan command, `migrate` and `optimize:clear` included. The files
+are deleted directly, without booting Laravel. `php artisan optimize` rebuilds
+them later in the recipe. If the update fails and is rolled back, the restored
+application runs uncached until `php artisan optimize` runs again.
 
 Before installation, the updater shows every recipe command as a checkbox.
 Composer, migrations, npm install, and frontend build are selected only when
