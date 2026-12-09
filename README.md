@@ -126,7 +126,9 @@ warn when manual database review may be required. That warning appears only
 when `php artisan migrate` actually reached the database; a migrate that
 crashes while Laravel boots reports that no migrations were run.
 
-For the Laravel recipes, the updater deletes Laravel's cached bootstrap files
+For Laravel applications (the Laravel recipes, or any recipe such as Custom
+when the installation has `artisan` and `bootstrap/cache`, e.g. offline clients
+without Composer or npm), the updater deletes Laravel's cached bootstrap files
 (`bootstrap/cache/*.php`: config, services, packages, routes, events) right
 after installing the files and before any artisan command runs. With a cached
 config, Laravel reads its service providers from the cache instead of

@@ -257,6 +257,13 @@ def update_env_version(installation: Path, version: str, variable: str = "APP_VE
     return changed
 
 
+def is_laravel_installation(installation: Path, manifest: dict) -> bool:
+    """A Laravel recipe, or any recipe (e.g. Custom, for offline clients) on a Laravel app on disk."""
+    if profile_for(manifest).get("laravel"):
+        return True
+    return (installation / "artisan").is_file() and (installation / "bootstrap" / "cache").is_dir()
+
+
 def clear_laravel_bootstrap_cache(installation: Path) -> list[str]:
     """Delete Laravel's cached bootstrap files (config, services, packages, routes, events).
 
@@ -566,7 +573,7 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
             log.add(f"Updated {version_variable} to {manifest['version']}")
         else:
             log.add(f"{version_variable} is not present in .env; skipped")
-        if profile_for(manifest).get("laravel"):
+        if is_laravel_installation(installation, manifest):
             removed = clear_laravel_bootstrap_cache(installation)
             log.add(f"Cleared cached bootstrap files: {', '.join(removed)}" if removed else "No cached bootstrap files to clear")
         for command in profile_for(manifest).get("after_commands", []):

@@ -439,6 +439,9 @@ FAKE_ARTISAN = """
 import sys
 from pathlib import Path
 mode = Path("artisan-mode.txt").read_text().strip()
+if sys.argv[1:2] != ["migrate"]:
+    print("ran", " ".join(sys.argv[1:]))
+    sys.exit(0)
 if mode == "stale-cache" and Path("bootstrap/cache/config.php").exists():
     mode = "boot-crash"
 if mode == "boot-crash":
@@ -453,7 +456,7 @@ print("  2026_12_01_000000_create_things_table ........ 3.10ms DONE")
 
 
 class LaravelDeploymentTest(unittest.TestCase):
-    def deploy(self, mode: str, laravel: bool = True):
+    def deploy(self, mode: str, laravel: bool = True, commands: list[str] | None = None, artisan_file: bool = True):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -463,7 +466,8 @@ class LaravelDeploymentTest(unittest.TestCase):
         for name in ("config.php", "services.php", "packages.php", "routes-v7.php", "events.php"):
             (cache / name).write_text("<?php return [];", encoding="utf-8")
         (cache / ".gitignore").write_text("*\n!.gitignore\n", encoding="utf-8")
-        (installation / "artisan").write_text(FAKE_ARTISAN, encoding="utf-8")
+        if artisan_file:
+            (installation / "artisan").write_text(FAKE_ARTISAN, encoding="utf-8")
         (installation / "artisan-mode.txt").write_text(mode, encoding="utf-8")
         (installation / "app.txt").write_text("before", encoding="utf-8")
         payload = root / "payload.zip"
@@ -475,9 +479,12 @@ class LaravelDeploymentTest(unittest.TestCase):
             "deleted": [],
             "migrations": ["database/migrations/2026_12_01_000000_create_things_table.php"],
             "profile": {
-                "laravel": laravel,
+                **({"laravel": True} if laravel else {}),
                 "before_commands": [],
-                "after_commands": [f'"{sys.executable}" artisan migrate --force'],
+                "after_commands": [
+                    command.replace("php artisan", f'"{sys.executable}" artisan')
+                    for command in (["php artisan migrate --force"] if commands is None else commands)
+                ],
             },
         }
         progress = []
@@ -496,8 +503,17 @@ class LaravelDeploymentTest(unittest.TestCase):
         self.assertTrue(any("Cleared cached bootstrap files" in line for line in progress))
         self.assertEqual((installation / "app.txt").read_text(encoding="utf-8"), "after")
 
-    def test_non_laravel_profiles_leave_bootstrap_cache_alone(self):
-        installation, error, _ = self.deploy("ok", laravel=False)
+    def test_custom_recipe_on_a_laravel_app_also_clears_the_cache(self):
+        # SandokTa3adod uses the Custom recipe (offline clients: no composer, no npm).
+        commands = ["php artisan migrate --force", "php artisan db:seed --class=AdminUserSeeder --force", "php artisan optimize:clear", "php artisan optimize", "php artisan up"]
+        installation, error, progress = self.deploy("stale-cache", laravel=False, commands=commands)
+
+        self.assertIsNone(error)
+        self.assertFalse((installation / "bootstrap" / "cache" / "config.php").exists())
+        self.assertTrue(any("ran db:seed --class=AdminUserSeeder --force" in line for line in progress))
+
+    def test_non_laravel_apps_leave_bootstrap_cache_alone(self):
+        installation, error, _ = self.deploy("ok", laravel=False, commands=[], artisan_file=False)
 
         self.assertIsNone(error)
         self.assertTrue((installation / "bootstrap" / "cache" / "config.php").is_file())
