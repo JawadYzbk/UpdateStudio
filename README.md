@@ -58,8 +58,9 @@ You can also double-click `launch.bat`.
 1. Pick the **Project** at the top (or **Open…** a Git repository). Its saved
    settings load automatically.
 2. **Which client, and where is it installed?** Pick the **Client** (a deployment
-   target of this project, for example an office or a server; **+ New client**
-   adds one) and its install folder. The window shows what that client last
+   target of this project, for example an office or a server; **+ New** adds one,
+   **Edit…** renames it and sets its install folder, installer language and
+   offline mode, **Remove** deletes it with its history) and its install folder. The window shows what that client last
    received and preselects **From** right after it (see *Client release history*).
    When the install folder is on this computer and holds an Update Studio
    install, its recorded commit is used instead, and the window shows what is
@@ -70,7 +71,9 @@ You can also double-click `launch.bat`.
    new migrations and warnings. The version is read from the repository (see
    below).
 4. **Output:** choose the folder and the switches:
-   - **Updater EXE:** a self-contained graphical updater with backup + rollback.
+   - **Small update file:** a `.usupdate` file about the size of the changes,
+     opened by the reusable updater (see *Small update files*).
+   - **Self-contained EXE:** the updater with this update inside (about 30 MB).
    - **Extracted folder:** a paste-ready copy of the files.
    - **Include public/build:** ship the current frontend build, even if ignored.
    - **Complete app:** every committed file plus the current root `vendor` and
@@ -107,6 +110,43 @@ starts right after it, so a failed or never-installed package is not skipped.
 Clients and their history are stored with the project's preferences (below).
 Projects saved by earlier versions become a client named *Default* with their
 install folder and last generated package.
+
+### Offline clients
+
+Mark a client **Offline** (in **Edit…**) when its machine has no internet,
+Composer or npm. Its packages then always include `public/build`, the installer
+leaves out every `composer` / `npm` command, and when `composer.json` or
+`composer.lock` changed in the range, the changed Composer packages are shipped
+instead of running Composer on the client:
+
+- Update Studio runs `composer install --no-dev --optimize-autoloader --no-scripts`
+  on a copy of the **To** commit (Composer is needed on the packaging computer).
+- Only the packages whose version or reference changed since the client's base
+  commit are packaged, plus `vendor/composer` and `vendor/autoload.php`. Each of
+  those folders is replaced as a unit; packages removed from `composer.lock` are
+  deleted. The rest of `vendor` is left alone.
+- Before changing anything, the updater checks that every package it does not
+  ship is installed on the client at the expected version (from the client's
+  `vendor/composer/installed.json`). Otherwise it stops with the list of
+  differences; send a **Complete app** package to that client once.
+
+### Small update files
+
+A self-contained EXE carries Python and the interface (about 30 MB) for every
+update. With **Small update file**, Studio writes `<package>.usupdate` instead,
+about the size of the changed files, and copies the reusable updater
+`UpdateStudio-Updater.exe` next to it. Send the updater to a client once; after
+its first run, double-clicking a `.usupdate` file opens it (a per-user file
+association, no administrator rights). The updater also opens a file dropped on
+it or chosen with **Open with**, or picks the newest `.usupdate` in its own folder.
+
+Each file records the updater version it needs and a SHA-256 of its payload; an
+older updater refuses it and asks for the new one, and a damaged file is
+refused. The client's History records which updater version each package needed,
+so the result tells you whether that client already has the current updater. The
+reusable updater is built once per Update Studio version and cached in
+`%APPDATA%\UpdateStudio\runtime`. Projects saved before this feature switch to
+small files (the self-contained EXE switch is turned off; turn it back on if needed).
 
 ### Version
 
@@ -166,6 +206,25 @@ The application version must be valid SemVer (for example `2.7.0`). During
 deployment it replaces an existing version value in `.env`. The variable name
 is configurable in Studio and defaults to `APP_VERSION`. The updater does not
 add the variable when absent and restores its old value on rollback.
+
+### Database backup
+
+When the installer will run `php artisan migrate`, it first backs up the
+database, right after maintenance mode starts and before any file changes, so
+the backup matches the installed code:
+
+- MySQL / MariaDB: `mysqldump --single-transaction` (found on `PATH` or in the
+  WAMP, Laragon or XAMPP folders). The connection comes from `.env`; the password
+  is passed in a temporary option file, never on the command line. If the dump
+  fails, the update stops before changing anything.
+- SQLite: the database file is copied.
+- When `spatie/laravel-backup` is installed, `php artisan backup:run --only-db`
+  also runs, so the application's own backups get a copy as well.
+
+Backups are kept in `.update_studio/db-backups/` (the last five). If the update
+fails after the migrations touched the database, the database is restored from
+that backup after the files are rolled back (tables created by the failed
+migrations are dropped first). **Rollback latest** offers the same restore.
 
 Successful deployments write `.update_studio/deployment.json` and a timestamped
 log below `.update_studio/logs/`. **Rollback latest** restores the newest backup.

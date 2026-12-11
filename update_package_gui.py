@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import json
 import posixpath
 import re
@@ -17,9 +18,11 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
+from project_preferences import config_dir
+from updater_runtime import PACKAGE_EXTENSION, PACKAGE_FORMAT, RUNTIME_VERSION, file_sha256, load_package_file
 from project_preferences import (
     PROTECTED_DEFAULTS, PROTECTED_MODES, PreferencesStore, ProjectSettings,
-    add_client, find_client, last_release, release_entry, remove_client, rename_client, set_release_status,
+    add_client, client_runtime, find_client, last_release, release_entry, remove_client, rename_client, set_release_status,
 )
 
 
@@ -526,10 +529,10 @@ def create_package(
     if not exclude_build:
         build_dir = repo / "public" / "build"
         if not build_dir.is_dir():
-            raise FileNotFoundError("public/build does not exist. Run the frontend build or enable 'Exclude build'.")
+            raise FileNotFoundError("public/build does not exist. Run the frontend build first (offline clients always get it), or turn off 'Include public/build'.")
         build_files = sorted(path for path in build_dir.rglob("*") if path.is_file())
         if not build_files:
-            raise FileNotFoundError("public/build is empty. Run the frontend build or enable 'Exclude build'.")
+            raise FileNotFoundError("public/build is empty. Run the frontend build first (offline clients always get it), or turn off 'Include public/build'.")
     build_paths = [path.relative_to(repo).as_posix() for path in build_files]
     dependencies = dependency_files(repo) if complete_app else list((vendor or {}).get("files", []))
     dependency_paths = [relative for _, relative in dependencies]
@@ -589,8 +592,7 @@ def create_package(
     return zip_path, folder_path, deleted_path, len(included)
 
 
-def build_updater_exe(
-    output_dir: Path,
+def package_manifest(
     zip_path: Path,
     deleted_path: Path | None,
     start: str,
@@ -601,16 +603,16 @@ def build_updater_exe(
     migrations: list[str] | None = None,
     dependencies: list[str] | None = None,
     warnings: list[str] | None = None,
-    progress=None,
     replace_directories: list[str] | None = None,
     vendor_delta: dict | None = None,
-) -> Path:
-    progress = progress or (lambda _message: None)
-    package_id = zip_path.stem
+) -> dict:
+    """The update manifest the updater reads, for a verified package archive."""
     with zipfile.ZipFile(zip_path) as archive:
         included = sorted(name for name in archive.namelist() if not name.endswith("/"))
     manifest = {
-        "package_id": package_id,
+        "package_id": zip_path.stem,
+        "format": PACKAGE_FORMAT,
+        "runtime_version": RUNTIME_VERSION,
         "title": "Application Update",
         "start": start,
         "end": end,
@@ -629,21 +631,107 @@ def build_updater_exe(
     }
     if vendor_delta:
         manifest["vendor_delta"] = {key: vendor_delta[key] for key in ("replace", "remove", "packages")}
-    resource_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    updater_source = resource_root / "updater_runtime.py"
-    arabic_font = resource_root / "assets" / "fonts" / "NotoSansArabic.ttf"
-    arabic_semibold_font = resource_root / "assets" / "fonts" / "NotoSansArabic-SemiBold.ttf"
-    arabic_font_license = resource_root / "assets" / "fonts" / "NotoSansArabic-OFL.txt"
-    if profile and profile.get("language") == "ar" and not all(path.is_file() for path in (arabic_font, arabic_semibold_font, arabic_font_license)):
-        raise FileNotFoundError("Arabic font asset is missing. Rebuild Update Studio with assets/fonts included.")
-    python = shutil.which("python") if getattr(sys, "frozen", False) else sys.executable
-    if not python or subprocess.run(
-        [python, "-c", "import PyInstaller"],
-        capture_output=True,
-        creationflags=CREATE_NO_WINDOW,
-    ).returncode:
-        raise FileNotFoundError("Run 'python -m pip install pyinstaller' before creating an updater EXE.")
+    return manifest
 
+
+def write_package_file(output_dir: Path, zip_path: Path, manifest: dict) -> Path:
+    """A small ``.usupdate`` file (manifest + payload) opened by an updater the client already has."""
+    manifest = dict(manifest, payload_sha256=file_sha256(zip_path))
+    target = output_dir / f"{zip_path.stem}{PACKAGE_EXTENSION}"
+    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("update_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+        archive.write(zip_path, "payload.zip")
+    with tempfile.TemporaryDirectory(prefix="usupdate-check-") as check:
+        load_package_file(target, Path(check))  # verify it opens
+    return target
+
+
+def _updater_sources() -> tuple[Path, list[Path]]:
+    resource_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    fonts = [resource_root / "assets" / "fonts" / name for name in ("NotoSansArabic.ttf", "NotoSansArabic-SemiBold.ttf", "NotoSansArabic-OFL.txt")]
+    return resource_root / "updater_runtime.py", fonts
+
+
+def _pyinstaller() -> str:
+    python = shutil.which("python") if getattr(sys, "frozen", False) else sys.executable
+    if not python or subprocess.run([python, "-c", "import PyInstaller"], capture_output=True, creationflags=CREATE_NO_WINDOW).returncode:
+        raise FileNotFoundError("Run 'python -m pip install pyinstaller' before creating an updater EXE.")
+    return python
+
+
+def _run_pyinstaller(python: str, name: str, distpath: Path, workdir: Path, datas: list[Path], source: Path, progress) -> None:
+    process = subprocess.Popen(
+        [python, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed", "--name", name,
+         "--distpath", str(distpath), "--workpath", str(workdir / "work"), "--specpath", str(workdir / "spec"),
+         *[argument for data in datas for argument in ("--add-data", f"{data}{os.pathsep}.")], str(source)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+    )
+    assert process.stdout is not None
+    with process.stdout:
+        for line in process.stdout:
+            if line.strip():
+                progress(line.rstrip())
+    if process.wait():
+        raise subprocess.CalledProcessError(process.returncode, process.args)
+
+
+def generic_updater(progress=None) -> Path:
+    """The reusable updater EXE (no payload) that opens ``.usupdate`` files; built once and cached.
+
+    The cache key is a hash of the updater source and fonts, so a changed updater is rebuilt.
+    """
+    progress = progress or (lambda _message: None)
+    source, fonts = _updater_sources()
+    if not all(path.is_file() for path in fonts):
+        raise FileNotFoundError("Arabic font asset is missing. Rebuild Update Studio with assets/fonts included.")
+    digest = hashlib.sha256()
+    for path in (source, *fonts):
+        digest.update(path.read_bytes())
+    cache = config_dir() / "runtime"
+    exe = cache / f"UpdateStudio-Updater-v{RUNTIME_VERSION}-{digest.hexdigest()[:10]}.exe"
+    if exe.is_file():
+        progress(f"Using the cached reusable updater {exe.name}")
+        return exe
+    cache.mkdir(parents=True, exist_ok=True)
+    progress("Building the reusable updater EXE (once per Update Studio version)")
+    with tempfile.TemporaryDirectory(prefix="update-runtime-") as temp:
+        _run_pyinstaller(_pyinstaller(), exe.stem, cache, Path(temp), fonts, source, progress)
+    if not exe.is_file():
+        raise RuntimeError("PyInstaller finished without creating the reusable updater EXE.")
+    return exe
+
+
+def safe_file_name(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-.") or "Application"
+
+
+def build_updater_exe(
+    output_dir: Path,
+    zip_path: Path,
+    deleted_path: Path | None,
+    start: str,
+    end: str,
+    profile: dict | None = None,
+    version: str = "",
+    changes: dict | None = None,
+    migrations: list[str] | None = None,
+    dependencies: list[str] | None = None,
+    warnings: list[str] | None = None,
+    progress=None,
+    replace_directories: list[str] | None = None,
+    vendor_delta: dict | None = None,
+) -> Path:
+    progress = progress or (lambda _message: None)
+    manifest = package_manifest(zip_path, deleted_path, start, end, profile, version, changes, migrations,
+                                dependencies, warnings, replace_directories, vendor_delta)
+    source, fonts = _updater_sources()
+    arabic = bool(profile and profile.get("language") == "ar")
+    if arabic and not all(path.is_file() for path in fonts):
+        raise FileNotFoundError("Arabic font asset is missing. Rebuild Update Studio with assets/fonts included.")
+    python = _pyinstaller()
+    application = safe_file_name((profile or {}).get("application") or "Application")
+    name = f"{application}-Updater-{start[:8]}-{end[:8]}"
     with tempfile.TemporaryDirectory(prefix="update-exe-") as temp:
         progress("Preparing embedded payload and deployment manifest")
         staging = Path(temp)
@@ -651,39 +739,8 @@ def build_updater_exe(
         manifest_path = staging / "update_manifest.json"
         shutil.copy2(zip_path, payload)
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        name = f"SandokTa3adod-Updater-{start[:8]}-{end[:8]}"
         progress("Building self-contained updater EXE")
-        process = subprocess.Popen(
-            [
-                python,
-                "-m",
-                "PyInstaller",
-                "--noconfirm",
-                "--clean",
-                "--onefile",
-                "--windowed",
-                "--name", name,
-                "--distpath", str(output_dir),
-                "--workpath", str(staging / "work"),
-                "--specpath", str(staging / "spec"),
-                "--add-data", f"{payload}{os.pathsep}.",
-                "--add-data", f"{manifest_path}{os.pathsep}.",
-                *( ["--add-data", f"{arabic_font}{os.pathsep}.", "--add-data", f"{arabic_semibold_font}{os.pathsep}.", "--add-data", f"{arabic_font_license}{os.pathsep}."] if profile and profile.get("language") == "ar" else [] ),
-                str(updater_source),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=CREATE_NO_WINDOW,
-        )
-        assert process.stdout is not None
-        for line in process.stdout:
-            if line.strip():
-                progress(line.rstrip())
-        if process.wait():
-            raise subprocess.CalledProcessError(process.returncode, process.args)
+        _run_pyinstaller(python, name, output_dir, staging, [payload, manifest_path, *(fonts if arabic else [])], source, progress)
     exe = output_dir / f"{name}.exe"
     if not exe.is_file():
         raise RuntimeError("PyInstaller finished without creating the updater EXE.")
@@ -1042,6 +1099,7 @@ class UpdatePackageApp(ctk.CTk):
         self.complete_app_var = tk.BooleanVar(value=False)
         self.extract_var = tk.BooleanVar(value=True)
         self.create_exe_var = tk.BooleanVar(value=True)
+        self.small_package_var = tk.BooleanVar(value=True)
         self.version_var = tk.StringVar()
         self.version_hint_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="Open a project to begin")
@@ -1051,7 +1109,7 @@ class UpdatePackageApp(ctk.CTk):
         self.end_var.trace_add("write", lambda *_: (self._sync_version(), self._schedule_summary()))
         self.start_var.trace_add("write", lambda *_: self._schedule_summary())
         self.destination_var.trace_add("write", lambda *_: (self._schedule_save(), self._schedule_summary(refresh_installed=True)))
-        for variable in (self.output_var, self.complete_app_var, self.extract_var, self.create_exe_var):
+        for variable in (self.output_var, self.complete_app_var, self.extract_var, self.create_exe_var, self.small_package_var):
             variable.trace_add("write", lambda *_: self._schedule_save())
         self.include_build_var.trace_add("write", lambda *_: (self._schedule_save(), self._schedule_summary()))
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1144,7 +1202,8 @@ class UpdatePackageApp(ctk.CTk):
         switches = ctk.CTkFrame(output, fg_color="#FAFAFA", corner_radius=12)
         switches.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         switches.grid_columnconfigure((0, 1), weight=1)
-        self._switch(switches, 0, 0, "Updater EXE", "Installer with backup and rollback", self.create_exe_var)
+        self._switch(switches, 0, 0, "Small update file", "A few MB, opened by UpdateStudio-Updater.exe", self.small_package_var)
+        self._switch(switches, 2, 0, "Self-contained EXE", "About 30 MB: the updater with this update inside", self.create_exe_var)
         self._switch(switches, 0, 1, "Extracted folder", "Paste-ready copy of the files", self.extract_var)
         self._switch(switches, 1, 0, "Include public/build", "Ship the current frontend build", self.include_build_var)
         self._switch(switches, 1, 1, "Complete app", "Every file plus vendor and node_modules", self.complete_app_var)
@@ -1292,6 +1351,7 @@ class UpdatePackageApp(ctk.CTk):
             self.complete_app_var.set(settings.complete_app)
             self.extract_var.set(settings.extract)
             self.create_exe_var.set(settings.create_exe)
+            self.small_package_var.set(settings.small_package)
         finally:
             self._loading = False
         self.title(f"Update Studio — {repo.name}")
@@ -1314,6 +1374,7 @@ class UpdatePackageApp(ctk.CTk):
         self.settings.complete_app = self.complete_app_var.get()
         self.settings.extract = self.extract_var.get()
         self.settings.create_exe = self.create_exe_var.get()
+        self.settings.small_package = self.small_package_var.get()
 
     def save_preferences(self) -> None:
         if self._save_job:
@@ -1833,12 +1894,13 @@ class UpdatePackageApp(ctk.CTk):
         settings = self.settings
         offline = bool(profile.get("offline"))
         exclude_build = settings.exclude_build and not offline
-        options = (exclude_build, settings.complete_app, settings.extract, settings.create_exe, settings.output_dir, profile, version, offline)
+        options = (exclude_build, settings.complete_app, settings.extract, settings.create_exe, settings.output_dir, profile, version, offline,
+                   settings.small_package, client_runtime(client), (client or {}).get("name", "the client"))
         threading.Thread(target=self._generate, args=(self.repo, start, end, options), daemon=True).start()
 
     def _generate(self, repo: Path, start: str, end: str, options: tuple) -> None:
         try:
-            exclude_build, complete_app, extract, create_exe, output_dir, profile, version, offline = options
+            exclude_build, complete_app, extract, create_exe, output_dir, profile, version, offline, small, has_runtime, client_name = options
             self._append_log(f"Analyzing commits {start[:8]} → {end[:8]}")
             vendor = None
             with tempfile.TemporaryDirectory(prefix="update-vendor-") as staging:
@@ -1868,6 +1930,22 @@ class UpdatePackageApp(ctk.CTk):
                 lines.append(f"Folder: {folder_path}")
             if deleted_path:
                 lines.append(f"Delete manifest: {deleted_path}")
+            output = str(zip_path)
+            if small:
+                manifest = package_manifest(zip_path, deleted_path, start, end, profile, version, changes, migrations,
+                                            dependencies, warnings, replace_directories, vendor)
+                package_file = write_package_file(Path(output_dir), zip_path, manifest)
+                artifacts.append(str(package_file))
+                output = str(package_file)
+                self._append_log(f"Update file created ({package_file.stat().st_size / 1e6:.1f} MB)")
+                lines.append(f"Update file: {package_file} ({package_file.stat().st_size / 1e6:.1f} MB)")
+                updater = Path(output_dir) / "UpdateStudio-Updater.exe"
+                shutil.copy2(generic_updater(self._append_log), updater)
+                if has_runtime >= RUNTIME_VERSION:
+                    lines.append(f"{client_name} already has updater v{RUNTIME_VERSION}: send only the update file.")
+                else:
+                    lines.append(f"Send {updater.name} too (once): {client_name} has no updater v{RUNTIME_VERSION} yet. "
+                                 "After that, double-clicking an update file opens it.")
             if create_exe:
                 exe = build_updater_exe(
                     Path(output_dir), zip_path, deleted_path, start, end,
@@ -1877,11 +1955,14 @@ class UpdatePackageApp(ctk.CTk):
                 self._append_log("Updater EXE created")
                 lines.append(f"Auto-updater: {exe}")
                 artifacts.append(str(exe))
+                output = output if small else str(exe)
             if migrations:
                 lines.append(f"Migrations: {len(migrations)}")
             lines.extend(f"Warning: {warning}" for warning in warnings)
-            release = release_entry(start, end, version, count, len(migrations), artifacts[-1])
+            release = release_entry(start, end, version, count, len(migrations), output)
             release["artifacts"] = artifacts
+            release["kind"] = "update" if small else "exe" if create_exe else "zip"
+            release["runtime"] = RUNTIME_VERSION if small or create_exe else 0
             self.after(0, self._show_success, "\n".join(lines), repo, start, end, release)
         except Exception as error:
             self.after(0, self._show_error, str(error))

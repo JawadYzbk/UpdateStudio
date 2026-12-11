@@ -1,3 +1,5 @@
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -8,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from update_package_gui import package_manifest, write_package_file
 from update_package_gui import DEPLOYMENT_PRESETS, changed_paths, create_package, deployment_analysis, detect_version, find_repo, validate_destination, validate_env_variable, validate_version
 import updater_runtime
 from updater_runtime import (
@@ -18,6 +21,8 @@ from updater_runtime import (
     deploy_update,
     installer_text,
     latest_database_backup,
+    load_package_file,
+    locate_package,
     migrations_started,
     read_env_values,
     rollback_from,
@@ -459,6 +464,64 @@ if mode == "partial":
     sys.exit(1)
 print("  2026_12_01_000000_create_things_table ........ 3.10ms DONE")
 """
+
+
+class SmallPackageFileTest(unittest.TestCase):
+    def make_zip(self, root: Path) -> Path:
+        zip_path = root / "update-aaaa-bbbb.zip"
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            archive.writestr("app.txt", "after")
+        return zip_path
+
+    def test_update_file_round_trips_and_installs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            zip_path = self.make_zip(root)
+            manifest = package_manifest(zip_path, None, "a" * 40, "b" * 40, {"before_commands": [], "after_commands": []}, "1.2.3")
+            package = write_package_file(root, zip_path, manifest)
+            self.assertEqual(package.suffix, ".usupdate")
+            loaded, payload = load_package_file(package, root / "work")
+            self.assertEqual(loaded["version"], "1.2.3")
+            self.assertEqual(loaded["runtime_version"], updater_runtime.RUNTIME_VERSION)
+            installation = root / "app"
+            installation.mkdir()
+            (installation / "app.txt").write_text("before", encoding="utf-8")
+            deploy_update(installation, payload, loaded)
+            self.assertEqual((installation / "app.txt").read_text(encoding="utf-8"), "after")
+            self.assertIn('"runtime_version": 2', (installation / ".update_studio" / "deployment.json").read_text(encoding="utf-8"))
+
+    def test_damaged_or_too_new_update_files_are_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            zip_path = self.make_zip(root)
+            manifest = package_manifest(zip_path, None, "a" * 40, "b" * 40, {}, "1.0.0")
+            good = write_package_file(root, zip_path, manifest)
+            damaged = root / "damaged.usupdate"
+            with zipfile.ZipFile(good) as source, zipfile.ZipFile(damaged, "w") as target:
+                target.writestr("update_manifest.json", source.read("update_manifest.json"))
+                target.writestr("payload.zip", b"not the payload")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                load_package_file(damaged, root / "w1")
+            newer = root / "newer.usupdate"
+            with zipfile.ZipFile(newer, "w") as target:
+                target.writestr("update_manifest.json", json.dumps(dict(manifest, runtime_version=99)))
+                target.write(zip_path, "payload.zip")
+            with self.assertRaisesRegex(ValueError, "newer updater"):
+                load_package_file(newer, root / "w2")
+            (root / "junk.usupdate").write_text("nope", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not a valid update file"):
+                load_package_file(root / "junk.usupdate", root / "w3")
+
+    def test_updater_finds_the_update_to_open(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            self.assertIsNone(locate_package(["updater.exe"], folder))
+            older, newer = folder / "older.usupdate", folder / "newer.usupdate"
+            older.write_text("x", encoding="utf-8")
+            newer.write_text("x", encoding="utf-8")
+            os.utime(older, (1, 1))
+            self.assertEqual(locate_package(["updater.exe"], folder), newer)
+            self.assertEqual(locate_package(["updater.exe", str(older)], folder), older)
 
 
 class LaravelDeploymentTest(unittest.TestCase):

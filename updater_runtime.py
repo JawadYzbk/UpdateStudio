@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import fnmatch
+import hashlib
 import posixpath
 import re
 import ctypes
@@ -171,6 +172,79 @@ def safe_path(root: Path, relative: str) -> Path:
 
 def load_manifest() -> dict:
     return json.loads(resource_path("update_manifest.json").read_text(encoding="utf-8"))
+
+
+# Bumped whenever the updater gains behaviour a package relies on. A package states the version it
+# needs; an older updater refuses it instead of installing it the old way.
+RUNTIME_VERSION = 2
+PACKAGE_EXTENSION = ".usupdate"
+PACKAGE_FORMAT = 1
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_runtime(manifest: dict) -> None:
+    needed = int(manifest.get("runtime_version", 1))
+    if needed > RUNTIME_VERSION:
+        raise ValueError(
+            f"This update needs a newer updater (version {needed}; this one is version {RUNTIME_VERSION}).\n"
+            "Ask for the new UpdateStudio-Updater.exe and open the update with it.\n\n"
+            f"يحتاج هذا التحديث إلى نسخة أحدث من برنامج التحديث (الإصدار {needed})."
+        )
+
+
+def load_package_file(path: Path, workspace: Path | None = None) -> tuple[dict, Path]:
+    """Open a small ``.usupdate`` file: (manifest, payload.zip extracted to a temporary folder)."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            manifest = json.loads(archive.read("update_manifest.json"))
+            check_runtime(manifest)
+            workspace = workspace or Path(tempfile.mkdtemp(prefix="usupdate-"))
+            workspace.mkdir(parents=True, exist_ok=True)
+            payload = workspace / "payload.zip"
+            with archive.open("payload.zip") as source, payload.open("wb") as target:
+                shutil.copyfileobj(source, target)
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile) as error:
+        if isinstance(error, ValueError) and "newer updater" in str(error):
+            raise
+        raise ValueError(f"{path.name} is not a valid update file: {error}") from error
+    expected = manifest.get("payload_sha256", "")
+    if expected and file_sha256(payload) != expected:
+        raise ValueError(f"{path.name} is damaged (checksum mismatch). Ask for the update file again.")
+    return manifest, payload
+
+
+def locate_package(argv: list[str], folder: Path) -> Path | str | None:
+    """Which update to open: a file given on the command line (double-click, drag and drop),
+    the payload built into this EXE, the newest ``.usupdate`` next to it, or None to ask."""
+    for argument in argv[1:]:
+        if argument.lower().endswith(PACKAGE_EXTENSION) and Path(argument).is_file():
+            return Path(argument)
+    if resource_path("update_manifest.json").is_file() and resource_path("payload.zip").is_file():
+        return "embedded"
+    candidates = sorted(folder.glob(f"*{PACKAGE_EXTENSION}"), key=lambda path: path.stat().st_mtime, reverse=True) if folder.is_dir() else []
+    return candidates[0] if candidates else None
+
+
+def register_file_association(executable: Path) -> None:
+    """Open ``.usupdate`` files with this updater (per user, no administrator rights needed)."""
+    if os.name != "nt":
+        return
+    import winreg
+    command = f'"{executable}" "%1"'
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\{PACKAGE_EXTENSION}") as key:
+        winreg.SetValue(key, "", winreg.REG_SZ, "UpdateStudio.Update")
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\UpdateStudio.Update") as key:
+        winreg.SetValue(key, "", winreg.REG_SZ, "Application update")
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\UpdateStudio.Update\shell\open\command") as key:
+        winreg.SetValue(key, "", winreg.REG_SZ, command)
+    ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)
 
 
 def profile_for(manifest: dict) -> dict:
@@ -761,6 +835,7 @@ def write_deployment_metadata(installation: Path, manifest: dict) -> Path:
                 "version": manifest.get("version", ""),
                 "commit": manifest.get("end", ""),
                 "package_id": manifest["package_id"],
+                "runtime_version": RUNTIME_VERSION,
                 "installed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             },
             ensure_ascii=False,
@@ -877,15 +952,15 @@ def latest_backup(installation: Path) -> Path:
 
 
 class UpdaterApp(ctk.CTk):
-    def __init__(self) -> None:
+    def __init__(self, manifest: dict | None = None, payload: Path | None = None) -> None:
         super().__init__()
-        self.manifest = load_manifest()
+        self.manifest = manifest or load_manifest()
         self.profile = profile_for(self.manifest)
         self.language = self.profile.get("language", "en")
         if self.language not in INSTALLER_TEXT:
             self.language = "en"
         self.font_family = register_arabic_font() if self.language == "ar" else "Segoe UI"
-        self.payload = resource_path("payload.zip")
+        self.payload = payload or resource_path("payload.zip")
         self.installation_var = tk.StringVar(value=self.profile.get("default_destination", ""))
         self.status_var = tk.StringVar(value=self.t("ready"))
         self.title(self.t("title"))
@@ -1180,5 +1255,44 @@ class UpdaterApp(ctk.CTk):
             messagebox.showerror(self.t("rollback_failed"), str(error))
 
 
+def main(argv: list[str]) -> None:
+    executable = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
+    found = locate_package(argv, executable.parent)
+    if found == "embedded":
+        manifest = load_manifest()
+        try:
+            check_runtime(manifest)
+        except ValueError as error:
+            messagebox.showerror("Update", str(error))
+            return
+        UpdaterApp(manifest).mainloop()
+        return
+    if getattr(sys, "frozen", False):
+        try:
+            register_file_association(executable)
+        except OSError:
+            pass
+    if found is None:
+        chooser = tk.Tk()
+        chooser.withdraw()
+        selected = filedialog.askopenfilename(
+            parent=chooser, title="Choose the update file / اختر ملف التحديث",
+            filetypes=[("Update", f"*{PACKAGE_EXTENSION}"), ("All files", "*.*")],
+        )
+        chooser.destroy()
+        if not selected:
+            return
+        found = Path(selected)
+    try:
+        manifest, payload = load_package_file(Path(found))
+    except ValueError as error:
+        messagebox.showerror("Update", str(error))
+        return
+    try:
+        UpdaterApp(manifest, payload).mainloop()
+    finally:
+        shutil.rmtree(payload.parent, ignore_errors=True)
+
+
 if __name__ == "__main__":
-    UpdaterApp().mainloop()
+    main(sys.argv)

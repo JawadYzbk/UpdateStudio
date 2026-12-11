@@ -76,6 +76,8 @@ class ProjectSettings:
     complete_app: bool = False
     extract: bool = True
     create_exe: bool = True
+    # A small .usupdate file opened by the reusable updater, instead of a 30 MB EXE every time.
+    small_package: bool = True
     last_start_commit: str = ""
     last_end_commit: str = ""
     # Deployment targets of this project, each {"name", "destination", "history": [release...]}.
@@ -121,6 +123,9 @@ class ProjectSettings:
         settings.required_env = [str(name) for name in settings.required_env if str(name).strip()]
         settings.before_commands = [str(command) for command in settings.before_commands if str(command).strip()]
         settings.after_commands = [str(command) for command in settings.after_commands if str(command).strip()]
+        if data and "small_package" not in data:
+            # Saved before small update files existed: send those instead of a 30 MB EXE each time.
+            settings.create_exe = False
         settings.clients = clean_clients(settings.clients)
         if not settings.clients and (settings.destination or settings.last_end_commit):
             # Version 1 stores had one destination and the last package per project: they
@@ -144,6 +149,9 @@ def release_entry(start: str, end: str, version: str = "", files: int = 0, migra
         "start": start, "end": end, "version": version, "files": files,
         "migrations": migrations, "output": output, "status": status,
         "status_at": "", "notes": "", "artifacts": [],
+        # kind: "update" (.usupdate file), "exe" (self-contained updater) or "zip" (files only);
+        # runtime: the updater version the package needs, so we know which updater a client has.
+        "kind": "", "runtime": 0,
     }
 
 
@@ -162,10 +170,10 @@ def clean_clients(clients) -> list[dict]:
             if not isinstance(release, dict) or not release.get("end"):
                 continue
             entry = release_entry(str(release.get("start", "")), str(release["end"]), created_at=str(release.get("created_at", "")))
-            for key in ("version", "output", "status_at", "notes"):
+            for key in ("version", "output", "status_at", "notes", "kind"):
                 entry[key] = str(release.get(key, ""))
             entry["artifacts"] = [str(path) for path in release.get("artifacts") or [] if str(path).strip()]
-            for key in ("files", "migrations"):
+            for key in ("files", "migrations", "runtime"):
                 try:
                     entry[key] = int(release.get(key, 0))
                 except (TypeError, ValueError):
@@ -240,6 +248,12 @@ def set_release_status(release: dict, status: str) -> None:
         raise ValueError(f"Unknown release status: {status}")
     release["status"] = status
     release["status_at"] = datetime.now().isoformat(timespec="seconds")
+
+
+def client_runtime(client: dict | None) -> int:
+    """Newest updater version the client is known to have: from packages marked installed."""
+    return max((release.get("runtime", 0) for release in (client or {}).get("history", [])
+                if release["status"] == "installed" and release.get("kind") in {"update", "exe"}), default=0)
 
 
 class PreferencesStore:

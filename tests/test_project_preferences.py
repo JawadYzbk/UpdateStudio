@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from project_preferences import (
-    PreferencesStore, ProjectSettings, add_client, find_client, last_release, normalize_remote, project_key,
+    PreferencesStore, ProjectSettings, add_client, client_runtime, find_client, last_release, normalize_remote, project_key,
     release_entry, remove_client, rename_client, set_release_status,
 )
 from update_package_gui import (
@@ -266,6 +266,27 @@ class ClientHistoryTest(unittest.TestCase):
         reloaded = ProjectSettings.from_dict(settings.to_dict())
         self.assertTrue(find_client(reloaded, "offline office")["offline"])
         self.assertEqual(find_client(reloaded, "offline office")["language"], "ar")
+
+    def test_known_updater_version_comes_from_installed_releases(self):
+        settings = ProjectSettings()
+        client = add_client(settings, "Office")
+        exe, update, files = release_entry("a", "b"), release_entry("c", "d"), release_entry("e", "f")
+        exe.update(kind="exe", runtime=1)
+        update.update(kind="update", runtime=2)
+        files.update(kind="zip", runtime=0)
+        client["history"] += [exe, update, files]
+        self.assertEqual(client_runtime(client), 0)
+        set_release_status(exe, "installed")
+        self.assertEqual(client_runtime(client), 1)
+        set_release_status(update, "installed")
+        set_release_status(files, "installed")
+        self.assertEqual(client_runtime(client), 2)
+        self.assertEqual(client_runtime(None), 0)
+
+    def test_old_projects_switch_to_small_update_files(self):
+        self.assertFalse(ProjectSettings.from_dict({"create_exe": True, "destination": "C:/x"}).create_exe)
+        self.assertTrue(ProjectSettings.from_dict({"create_exe": True, "small_package": False}).create_exe)
+        self.assertTrue(ProjectSettings().small_package)
 
     def test_damaged_client_records_are_dropped(self):
         settings = ProjectSettings.from_dict({"clients": [
