@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import json
+import posixpath
 import re
 import shutil
 import subprocess
@@ -415,6 +416,99 @@ def dependency_files(repo: Path) -> list[tuple[Path, str]]:
     ]
 
 
+def composer_packages(data) -> dict[str, dict]:
+    """name -> package from a composer.lock ("packages") or vendor/composer/installed.json."""
+    if isinstance(data, dict):
+        data = data.get("packages", [])
+    return {package["name"]: package for package in data or [] if isinstance(package, dict) and package.get("name")}
+
+
+def package_identity(package: dict | None) -> tuple[str, str]:
+    package = package or {}
+    reference = (package.get("dist") or {}).get("reference") or (package.get("source") or {}).get("reference") or ""
+    return str(package.get("version", "")), str(reference)
+
+
+def lock_packages(repo: Path, commit: str) -> dict[str, dict]:
+    """Runtime (non-dev) packages locked at ``commit``; {} when it has no composer.lock."""
+    try:
+        return composer_packages(json.loads(str(git(repo, "show", f"{commit}:composer.lock"))))
+    except (subprocess.CalledProcessError, ValueError):
+        return {}
+
+
+def composer_changes(repo: Path, start: str, end: str) -> tuple[list[str], list[str], bool]:
+    """(changed or new packages, removed packages, whether composer.json/lock changed) in a range."""
+    included, deleted = changed_paths(repo, start, end)
+    if not {"composer.json", "composer.lock"} & set(included + deleted):
+        return [], [], False
+    old, new = lock_packages(repo, inclusive_base(repo, start)), lock_packages(repo, end)
+    changed = sorted(name for name, package in new.items() if package_identity(package) != package_identity(old.get(name)))
+    return changed, sorted(set(old) - set(new)), True
+
+
+def build_vendor_delta(repo: Path, end: str, changed: list[str], removed: list[str], staging: Path, progress=None) -> dict:
+    """The vendor files an offline client needs for ``end``, built cleanly with Composer here.
+
+    ``composer install --no-dev --optimize-autoloader`` runs on a copy of the end commit, so the
+    autoloader and ``installed.json`` match the shipped code. Only the changed packages, plus
+    ``vendor/composer`` and ``vendor/autoload.php``, are shipped; the updater replaces each of
+    those folders as a unit and checks that every other package is already installed.
+    """
+    progress = progress or (lambda _message: None)
+    composer = shutil.which("composer")
+    if not composer:
+        raise FileNotFoundError("Composer is needed on this computer to prepare vendor for offline clients.")
+    app = staging / "app"
+    app.mkdir(parents=True)
+    archive_path = staging / "source.zip"
+    archive_path.write_bytes(bytes(git(repo, "archive", "--format=zip", end, text=False)))
+    with zipfile.ZipFile(archive_path) as archive:
+        archive.extractall(app)
+    progress("Installing Composer packages for the offline client (no dev packages)")
+    process = subprocess.Popen(
+        [composer, "install", "--no-dev", "--optimize-autoloader", "--no-scripts", "--no-interaction", "--no-progress"],
+        cwd=app, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+    )
+    assert process.stdout is not None
+    with process.stdout:
+        for line in process.stdout:
+            if line.strip():
+                progress(line.rstrip())
+    if process.wait():
+        raise RuntimeError("composer install failed while preparing vendor; see the log.")
+    installed = composer_packages(json.loads((app / "vendor" / "composer" / "installed.json").read_text(encoding="utf-8")))
+    folders = {}
+    for name, package in installed.items():
+        if package.get("install-path"):
+            folders[name] = posixpath.normpath(f"vendor/composer/{package['install-path']}")
+    replace = sorted({folders[name] for name in changed if folders.get(name, "").startswith("vendor/")})
+    remove = sorted({f"vendor/{name}" for name in removed} - set(replace) - set(folders.values()))
+    files = []
+    for folder in [*replace, "vendor/composer"]:
+        for path in sorted((app / folder).rglob("*")):
+            if path.is_file():
+                files.append((path, path.relative_to(app).as_posix()))
+    files.append((app / "vendor" / "autoload.php", "vendor/autoload.php"))
+    return {
+        "files": files,
+        "replace": [*replace, "vendor/composer"],
+        "remove": remove,
+        "packages": {name: installed[name].get("version", "") for name in changed if name in installed},
+    }
+
+
+def replacement_directories_for(included: list[str], complete_app: bool, vendor: dict | None) -> list[str]:
+    """Folders the updater replaces as a unit: the build, and vendor as a whole or per package."""
+    directories = ["public/build"] if any(path.startswith("public/build/") for path in included) else []
+    if complete_app:
+        directories += [folder for folder in ("vendor", "node_modules") if any(path.startswith(f"{folder}/") for path in included)]
+    elif vendor:
+        directories += vendor["replace"] + vendor["remove"]
+    return directories
+
+
 def create_package(
     repo: Path,
     output_dir: Path,
@@ -423,6 +517,7 @@ def create_package(
     exclude_build: bool,
     extract: bool,
     complete_app: bool = False,
+    vendor: dict | None = None,
 ) -> tuple[Path, Path | None, Path | None, int]:
     included, deleted = changed_paths(repo, start, end)
     git_included = [path for path in included if not path.startswith("public/build/")]
@@ -436,7 +531,7 @@ def create_package(
         if not build_files:
             raise FileNotFoundError("public/build is empty. Run the frontend build or enable 'Exclude build'.")
     build_paths = [path.relative_to(repo).as_posix() for path in build_files]
-    dependencies = dependency_files(repo) if complete_app else []
+    dependencies = dependency_files(repo) if complete_app else list((vendor or {}).get("files", []))
     dependency_paths = [relative for _, relative in dependencies]
     included = sorted(set(git_included + build_paths + dependency_paths))
     if not included and not deleted:
@@ -507,6 +602,8 @@ def build_updater_exe(
     dependencies: list[str] | None = None,
     warnings: list[str] | None = None,
     progress=None,
+    replace_directories: list[str] | None = None,
+    vendor_delta: dict | None = None,
 ) -> Path:
     progress = progress or (lambda _message: None)
     package_id = zip_path.stem
@@ -526,8 +623,12 @@ def build_updater_exe(
         "migrations": migrations or [],
         "dependencies": dependencies or [],
         "warnings": warnings or [],
-        "replace_directories": [directory for directory in ("public/build", "vendor", "node_modules") if any(path.startswith(f"{directory}/") for path in included)],
+        "replace_directories": replace_directories if replace_directories is not None else [
+            directory for directory in ("public/build", "vendor", "node_modules") if any(path.startswith(f"{directory}/") for path in included)
+        ],
     }
+    if vendor_delta:
+        manifest["vendor_delta"] = {key: vendor_delta[key] for key in ("replace", "remove", "packages")}
     resource_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     updater_source = resource_root / "updater_runtime.py"
     arabic_font = resource_root / "assets" / "fonts" / "NotoSansArabic.ttf"
@@ -1639,6 +1740,17 @@ class UpdatePackageApp(ctk.CTk):
                 notices.append("This package starts before the installed commit; files already installed are sent again.")
         elif (self.installed or {}).get("commit"):
             notices.append("The installed commit is not in this repository.")
+        if (self._client() or {}).get("offline") and not self.complete_app_var.get():
+            try:
+                changed, removed, touched = composer_changes(self.repo, start, end)
+            except (OSError, subprocess.SubprocessError):
+                changed, removed, touched = [], [], False
+            warnings = [warning for warning in warnings if "public/build is excluded" not in warning]
+            if touched:
+                warnings = [warning for warning in warnings if not warning.startswith("composer.lock changed")]
+                names = ", ".join(changed[:6]) + (" …" if len(changed) > 6 else "")
+                notices.append(f"Offline client: {len(changed)} changed vendor package(s) will be shipped{f' ({names})' if names else ''}"
+                               f"{f', {len(removed)} removed' if removed else ''}. Composer runs on this computer while generating.")
         notices.extend(warnings)
         self.notice_label.configure(text="\n".join(f"⚠  {notice}" for notice in notices))
         set_box_lines(self.commit_list, [f"{commit.sha[:8]}  {commit.date}  {commit.subject}" for commit in commits])
@@ -1721,18 +1833,32 @@ class UpdatePackageApp(ctk.CTk):
         settings = self.settings
         offline = bool(profile.get("offline"))
         exclude_build = settings.exclude_build and not offline
-        options = (exclude_build, settings.complete_app, settings.extract, settings.create_exe, settings.output_dir, profile, version)
+        options = (exclude_build, settings.complete_app, settings.extract, settings.create_exe, settings.output_dir, profile, version, offline)
         threading.Thread(target=self._generate, args=(self.repo, start, end, options), daemon=True).start()
 
     def _generate(self, repo: Path, start: str, end: str, options: tuple) -> None:
         try:
-            exclude_build, complete_app, extract, create_exe, output_dir, profile, version = options
+            exclude_build, complete_app, extract, create_exe, output_dir, profile, version, offline = options
             self._append_log(f"Analyzing commits {start[:8]} → {end[:8]}")
-            self._append_log("Creating and verifying package archive")
-            zip_path, folder_path, deleted_path, count = create_package(repo, Path(output_dir), start, end, exclude_build, extract, complete_app)
+            vendor = None
+            with tempfile.TemporaryDirectory(prefix="update-vendor-") as staging:
+                if offline and not complete_app:
+                    changed, removed, touched = composer_changes(repo, start, end)
+                    if touched:
+                        self._append_log(f"Offline client: composer files changed ({len(changed)} package(s) changed, {len(removed)} removed)")
+                        vendor = build_vendor_delta(repo, end, changed, removed, Path(staging), self._append_log)
+                        self._append_log(f"Vendor for the offline client: {len(vendor['files'])} file(s) in {len(vendor['replace'])} folder(s)")
+                self._append_log("Creating and verifying package archive")
+                zip_path, folder_path, deleted_path, count = create_package(repo, Path(output_dir), start, end, exclude_build, extract, complete_app, vendor)
             self._append_log(f"Verified package archive ({count} files)")
+            with zipfile.ZipFile(zip_path) as archive:
+                archived = [name for name in archive.namelist() if not name.endswith("/")]
+            replace_directories = replacement_directories_for(archived, complete_app, vendor)
             included, _ = changed_paths(repo, start, end)
             _, dependencies, warnings = deployment_analysis(included, exclude_build)
+            if vendor:
+                warnings = [warning for warning in warnings if not warning.startswith("composer.lock changed")]
+                warnings.append(f"Offline: {len(vendor['packages'])} changed vendor package(s) are shipped; Composer is not needed on the client")
             migrations = added_migrations(repo, start, end)
             changes = change_details(repo, start, end)
             self._append_log(f"Detected {len(migrations)} new migrations and {len(dependencies)} dependency manifests")
@@ -1746,7 +1872,7 @@ class UpdatePackageApp(ctk.CTk):
                 exe = build_updater_exe(
                     Path(output_dir), zip_path, deleted_path, start, end,
                     profile, version, changes, migrations, dependencies, warnings,
-                    self._append_log,
+                    self._append_log, replace_directories, vendor,
                 )
                 self._append_log("Updater EXE created")
                 lines.append(f"Auto-updater: {exe}")

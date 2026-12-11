@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import fnmatch
+import posixpath
 import re
 import ctypes
 import shutil
@@ -293,6 +294,48 @@ MIGRATIONS_STARTED = re.compile(r"Running migrations|Migrating:|Migrated:|Migrat
 def migrations_started(output: str) -> bool:
     """Whether ``php artisan migrate`` output shows it reached the database (not a boot crash)."""
     return bool(MIGRATIONS_STARTED.search(output))
+
+
+def _composer_packages(data) -> dict[str, dict]:
+    if isinstance(data, dict):
+        data = data.get("packages", [])
+    return {package["name"]: package for package in data or [] if isinstance(package, dict) and package.get("name")}
+
+
+def _package_identity(package: dict | None) -> tuple[str, str]:
+    package = package or {}
+    reference = (package.get("dist") or {}).get("reference") or (package.get("source") or {}).get("reference") or ""
+    return str(package.get("version", "")), str(reference)
+
+
+def vendor_problems(installation: Path, payload: Path, manifest: dict) -> list[str]:
+    """Packages an offline (vendor delta) update relies on but this installation does not have.
+
+    The package ships only the vendor folders that changed. Every other package listed in its
+    ``vendor/composer/installed.json`` must already be installed here, at the same version.
+    """
+    delta = manifest.get("vendor_delta")
+    if not delta:
+        return []
+    with zipfile.ZipFile(payload) as archive:
+        wanted = _composer_packages(json.loads(archive.read("vendor/composer/installed.json")))
+    current_file = installation / "vendor" / "composer" / "installed.json"
+    try:
+        current = _composer_packages(json.loads(current_file.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return ["vendor/composer/installed.json is missing on this computer (Composer packages were never installed here)"]
+    shipped = set(delta.get("replace", []))
+    problems = []
+    for name, package in sorted(wanted.items()):
+        if not package.get("install-path"):
+            continue
+        folder = posixpath.normpath(f"vendor/composer/{package['install-path']}")
+        if folder in shipped:
+            continue
+        have = current.get(name)
+        if not have or _package_identity(have) != _package_identity(package) or not (installation / folder).is_dir():
+            problems.append(f"{name} {package.get('version', '')} (installed here: {have.get('version', '?') if have else 'missing'})")
+    return problems
 
 
 def run_command(command: str, installation: Path, log: DeploymentLog) -> None:
@@ -740,6 +783,15 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
         if missing:
             raise DeploymentError("Missing required environment variables: " + ", ".join(missing))
         log.add("Environment validation passed")
+        problems = vendor_problems(installation, payload, manifest)
+        if problems:
+            raise DeploymentError(
+                "The Composer packages on this computer do not match what this update expects, so nothing was changed.\n"
+                + "\n".join(f"• {problem}" for problem in problems)
+                + "\n\nAsk for a complete package (Complete app) for this computer."
+            )
+        if manifest.get("vendor_delta"):
+            log.add(f"Vendor check passed: {len(manifest['vendor_delta'].get('packages', {}))} changed package(s) will be replaced")
         for command in profile_for(manifest).get("before_commands", []):
             run_command(command, installation, log)
             maintenance_enabled = maintenance_enabled or "artisan down" in command.lower()
