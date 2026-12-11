@@ -185,6 +185,8 @@ def clean_clients(clients) -> list[dict]:
             "destination": str(client.get("destination", "")),
             # Offline clients have no Composer or npm (nor internet): everything ships ready.
             "offline": client.get("offline") is True,
+            # Inactive clients (no longer updated) are left out of "Send to all clients".
+            "active": client.get("active") is not False,
             # Installer language for this client; "" uses the project's language.
             "language": client.get("language") if client.get("language") in CLIENT_LANGUAGES else "",
             "history": history,
@@ -202,7 +204,7 @@ def add_client(settings: ProjectSettings, name: str, destination: str = "") -> d
         raise ValueError("A client needs a name.")
     if find_client(settings, name):
         raise ValueError(f"A client named '{name}' already exists.")
-    client = {"name": name, "destination": destination, "offline": False, "language": "", "history": []}
+    client = {"name": name, "destination": destination, "offline": False, "active": True, "language": "", "history": []}
     settings.clients.append(client)
     return client
 

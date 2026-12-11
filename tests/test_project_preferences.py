@@ -67,6 +67,8 @@ class SendToAllTest(unittest.TestCase):
             client("New")
             client("Unknown base", "f" * 40)
             client("Only failed", shas[0], status="failed")
+            client("Retired", shas[0])
+            find_client(settings, "Retired")["active"] = False
             rows = {row["client"]: row for row in plan_batch(settings, repo, end)}
             self.assertEqual((rows["Behind"]["start"], rows["Behind"]["kind"], rows["Behind"]["skip"]), (shas[1], "EXE", ""))
             self.assertEqual((rows["Has updater"]["start"], rows["Has updater"]["kind"]), (shas[1], "update file"))
@@ -75,7 +77,37 @@ class SendToAllTest(unittest.TestCase):
             self.assertIn("not in this repository", rows["Unknown base"]["skip"])
             # A failed package is never the base: that client has no usable release yet.
             self.assertIn("no release recorded", rows["Only failed"]["skip"])
+            self.assertIn("inactive", rows["Retired"]["skip"])
             self.assertFalse(any(row["start"] for row in rows.values() if row["skip"]))
+
+
+    def test_release_notes_list_user_facing_commits_only(self):
+        from update_package_gui import commits_behind, release_notes
+        with tempfile.TemporaryDirectory() as temp:
+            repo, shas = make_repo(Path(temp))
+            def commit(message):
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", message],
+                               cwd=repo, check=True, capture_output=True)
+                return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            first = commit("feat(reports): add the dues export")
+            commit("chore(release): v1.2.0")
+            commit("fix: wrong total on the dashboard")
+            commit("refactor(api): split the service")
+            end = commit("Tidy the login page")
+            profile = {"application": "Sandok", "after_commands": ["php artisan migrate --force"]}
+            notes = release_notes(repo, first, end, profile, "1.2.0", ["database/migrations/x.php"])
+            self.assertTrue(notes.startswith("Sandok 1.2.0 update"))
+            self.assertIn("New:\n- Add the dues export", notes)
+            self.assertIn("Fixes:\n- Wrong total on the dashboard", notes)
+            self.assertIn("Other changes:\n- Tidy the login page", notes)
+            self.assertNotIn("release", notes.lower().split("update", 1)[1])
+            self.assertNotIn("split the service", notes)
+            self.assertIn("Database: 1 change(s) (backed up", notes)
+            arabic = release_notes(repo, shas[-1], shas[-1], dict(profile, language="ar"), "1.0.0", [])
+            self.assertTrue(arabic.startswith("تحديث Sandok 1.0.0"))
+            self.assertEqual(commits_behind(repo, shas[0], end), len(shas) - 1 + 5)
+            self.assertEqual(commits_behind(repo, end, end), 0)
+            self.assertIsNone(commits_behind(repo, "f" * 40, end))
 
 
 class ProjectPreferencesTest(unittest.TestCase):
@@ -320,6 +352,11 @@ class ClientHistoryTest(unittest.TestCase):
         self.assertFalse(ProjectSettings.from_dict({"create_exe": True, "destination": "C:/x"}).create_exe)
         self.assertTrue(ProjectSettings.from_dict({"create_exe": True, "small_package": False}).create_exe)
         self.assertTrue(ProjectSettings().small_package)
+
+    def test_clients_are_active_unless_turned_off(self):
+        settings = ProjectSettings.from_dict({"clients": [{"name": "A"}, {"name": "B", "active": False}, {"name": "C", "active": "no"}]})
+        self.assertEqual([client["active"] for client in settings.clients], [True, False, True])
+        self.assertTrue(add_client(settings, "D")["active"])
 
     def test_damaged_client_records_are_dropped(self):
         settings = ProjectSettings.from_dict({"clients": [

@@ -126,12 +126,32 @@ recorded in that client's History. Before anything is built, a confirmation list
 what each client will get. Clients are skipped, with the reason, when they:
 
 - are already at that commit;
+- are turned off (**Active client** in **Edit…**; for clients you no longer update);
 - have no usable release recorded yet (none, or only failed ones): send them a
   package on their own first, so their starting point is known;
 - have a last release that is not in the repository or not on the way to **To**.
 
 If one client's package fails, the others are still built; the summary says
 which failed.
+
+### Clients overview
+
+The **Clients** tab lists every client of the project: what it has installed,
+the package sent and waiting for confirmation, and how many commits it is behind
+the selected **To** (or *up to date*). Inactive and offline clients are marked.
+**Installed** confirms a client's waiting package, **History** opens that
+client's history, and **Mark all sent as Installed** confirms every waiting
+package at once (after listing them).
+
+### Release notes
+
+Every package comes with `<package>-release-notes.txt` to send with it, in the
+client's installer language. It lists the commits of the range as *New* (`feat`),
+*Fixes* (`fix`), *Improvements* (`perf`) and *Other changes* (subjects that are
+not Conventional Commits), with the type prefix removed. Internal commits
+(`chore`, `ci`, `build`, `test`, `docs`, `style`, `refactor`, `revert`) are left
+out. New migrations are mentioned, with a note that the database is backed up
+first when the installer runs `artisan migrate`.
 
 Clients and their history are stored with the project's preferences (below).
 Projects saved by earlier versions become a client named *Default* with their

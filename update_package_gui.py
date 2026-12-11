@@ -744,6 +744,10 @@ def build_release(repo: Path, start: str, end: str, options: tuple, log) -> tupl
         lines.append(f"Auto-updater: {exe}")
         artifacts.append(str(exe))
         output = output if write_update else str(exe)
+    notes_path = Path(output_dir) / f"{Path(zip_path).stem}-release-notes.txt"
+    notes_path.write_text(release_notes(repo, start, end, profile, version, migrations), encoding="utf-8-sig")
+    artifacts.append(str(notes_path))
+    lines.append(f"Release notes for the client: {notes_path}")
     if migrations:
         lines.append(f"Migrations: {len(migrations)}")
     lines.extend(f"Warning: {warning}" for warning in warnings)
@@ -752,6 +756,56 @@ def build_release(repo: Path, start: str, end: str, options: tuple, log) -> tupl
     release["kind"] = "update" if write_update else "exe" if build_exe else "zip"
     release["runtime"] = RUNTIME_VERSION if write_update or build_exe else 0
     return lines, release
+
+
+CONVENTIONAL_SUBJECT = re.compile(r"^(?P<type>[a-z]+)(?:\([^)]*\))?!?:\s*(?P<text>.+)$")
+# Conventional Commit types users care about; the others (chore, ci, build, test, docs, style,
+# refactor, revert) are internal and stay out of the client's release notes.
+CLIENT_FACING_TYPES = {"feat": "new", "fix": "fixes", "perf": "improvements"}
+NOTES_TITLES = {"new": ("New", "جديد"), "fixes": ("Fixes", "إصلاحات"), "improvements": ("Improvements", "تحسينات"), "other": ("Other changes", "تغييرات أخرى")}
+
+
+def release_notes(repo: Path, start: str, end: str, profile: dict, version: str, migrations: list[str]) -> str:
+    """Plain-text notes to send with a package: the user-facing commits of the range, grouped."""
+    arabic = (profile or {}).get("language") == "ar"
+    groups: dict[str, list[str]] = {key: [] for key in NOTES_TITLES}
+    for commit in reversed(commits_in_range(repo, start, end)):  # oldest first
+        subject = commit.subject.strip()
+        match = CONVENTIONAL_SUBJECT.match(subject)
+        if match:
+            group = CLIENT_FACING_TYPES.get(match["type"])
+            if group is None:
+                continue
+            subject = match["text"].strip()
+        else:
+            group = "other"
+        subject = subject[:1].upper() + subject[1:]
+        if subject and subject not in groups[group]:
+            groups[group].append(subject)
+    name = f"{(profile or {}).get('application') or 'Application'} {version}".strip()
+    lines = [f"تحديث {name}" if arabic else f"{name} update", f"{start[:8]} → {end[:8]}   {datetime.now():%Y-%m-%d}", ""]
+    for key, items in groups.items():
+        if items:
+            lines.append(NOTES_TITLES[key][1 if arabic else 0] + ":")
+            lines.extend(f"- {item}" for item in items)
+            lines.append("")
+    if not any(groups.values()):
+        lines += ["صيانة وتحسينات داخلية." if arabic else "Maintenance and internal improvements.", ""]
+    if migrations:
+        backed_up = any("artisan migrate" in command for command in (profile or {}).get("after_commands", []))
+        if arabic:
+            lines.append(f"قاعدة البيانات: {len(migrations)} تعديل" + (" (تؤخذ نسخة احتياطية قبل تطبيقها)." if backed_up else "."))
+        else:
+            lines.append(f"Database: {len(migrations)} change(s)" + (" (backed up before they are applied)." if backed_up else "."))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def commits_behind(repo: Path, base: str, end: str) -> int | None:
+    """How many commits ``end`` is ahead of ``base``; None when ``base`` is not on its history."""
+    base = resolve_commit(repo, base)
+    if not base or not is_ancestor(repo, base, end):
+        return None
+    return int(str(git(repo, "rev-list", "--count", f"{base}..{end}")).strip() or 0)
 
 
 def plan_batch(settings: ProjectSettings, repo: Path, end: str) -> list[dict]:
@@ -765,6 +819,9 @@ def plan_batch(settings: ProjectSettings, repo: Path, end: str) -> list[dict]:
     for client in settings.clients:
         row = {"client": client["name"], "start": "", "skip": "", "kind": ""}
         rows.append(row)
+        if client.get("active", True) is False:
+            row["skip"] = "inactive (turn it on in Edit…)"
+            continue
         release = last_release(client)
         if release is None:
             row["skip"] = "no release recorded yet: send it a package on its own first"
@@ -1098,6 +1155,7 @@ class ClientDialog(ctk.CTkToplevel):
         self.destination_var = tk.StringVar(value=client.get("destination", ""))
         self.language_var = tk.StringVar(value=names.get(client.get("language", ""), "Project default"))
         self.offline_var = tk.BooleanVar(value=bool(client.get("offline")))
+        self.active_var = tk.BooleanVar(value=client.get("active", True) is not False)
         body = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14, border_width=1, border_color=BORDER)
         body.pack(fill="both", expand=True, padx=18, pady=(14, 0))
         body.grid_columnconfigure(1, weight=1)
@@ -1113,6 +1171,8 @@ class ClientDialog(ctk.CTkToplevel):
                 ctk.CTkLabel(body, text=helper, font=font(10), text_color=FAINT, anchor="w").grid(row=index * 2 + 1, column=1, sticky="w")
         offline = ctk.CTkFrame(body, fg_color="transparent")
         offline.grid(row=6, column=0, columnspan=2, sticky="ew", padx=16, pady=(14, 10))
+        ctk.CTkSwitch(offline, text="Active client", variable=self.active_var, font=font(11, "bold"), text_color=TEXT, progress_color=ACCENT).pack(anchor="w")
+        ctk.CTkLabel(offline, text="Included in Send to all clients. Turn it off for a client you no longer update.", font=font(10), text_color=FAINT, justify="left", anchor="w").pack(anchor="w", padx=(48, 0), pady=(0, 8))
         ctk.CTkSwitch(offline, text="Offline client", variable=self.offline_var, font=font(11, "bold"), text_color=TEXT, progress_color=ACCENT).pack(anchor="w")
         ctk.CTkLabel(offline, text="No internet, Composer or npm: packages always ship public/build and the changed vendor packages,\nand composer / npm commands are left out of the installer.", font=font(10), text_color=FAINT, justify="left", anchor="w").pack(anchor="w", padx=(48, 0))
         actions = ctk.CTkFrame(self, fg_color="transparent")
@@ -1139,6 +1199,7 @@ class ClientDialog(ctk.CTkToplevel):
             "destination": self.destination_var.get().strip(),
             "language": self.LANGUAGES.get(self.language_var.get(), ""),
             "offline": self.offline_var.get(),
+            "active": self.active_var.get(),
         }
         try:
             validate_destination(values["destination"])
@@ -1329,8 +1390,17 @@ class UpdatePackageApp(ctk.CTk):
         self.tabs = ctk.CTkTabview(side, fg_color="transparent", segmented_button_selected_color=ACCENT, segmented_button_selected_hover_color=ACCENT_HOVER, height=200)
         self.tabs.grid(row=3, column=0, sticky="nsew", padx=12, pady=(0, 6))
         commits_tab = self.tabs.add("Commits")
+        clients_tab = self.tabs.add("Clients")
         history_tab = self.tabs.add("History")
         log_tab = self.tabs.add("Log")
+        clients_tab.grid_columnconfigure(0, weight=1)
+        clients_tab.grid_rowconfigure(1, weight=1)
+        overview_bar = ctk.CTkFrame(clients_tab, fg_color="transparent")
+        overview_bar.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        secondary_button(overview_bar, "Mark all sent as Installed", self._mark_all_installed, width=190, height=28).pack(side="left")
+        self.overview_list = ctk.CTkScrollableFrame(clients_tab, fg_color="#FAFAFA", corner_radius=10)
+        self.overview_list.grid(row=1, column=0, sticky="nsew")
+        self.overview_list.grid_columnconfigure(0, weight=1)
         self.history_list = ctk.CTkScrollableFrame(history_tab, fg_color="#FAFAFA", corner_radius=10)
         self.history_list.grid(row=0, column=0, sticky="nsew")
         self.history_list.grid_columnconfigure(0, weight=1)
@@ -1565,7 +1635,7 @@ class UpdatePackageApp(ctk.CTk):
 
     def _client_saved(self, client: dict, values: dict) -> None:
         rename_client(self.settings, client["name"], values["name"])
-        client.update({key: values[key] for key in ("destination", "language", "offline")})
+        client.update({key: values[key] for key in ("destination", "language", "offline", "active")})
         self.client_combo.configure(values=[item["name"] for item in self.settings.clients])
         self.client_var.set(client["name"])
         self._loading = True
@@ -1662,6 +1732,61 @@ class UpdatePackageApp(ctk.CTk):
                 ("Delete", lambda i=index: self._delete_release(i), BAD),
             ):
                 ctk.CTkButton(buttons, text=text, command=command, width=40, height=24, corner_radius=7, fg_color="#F4F4F5", hover_color="#E4E4E7", text_color=color, font=font(10, "bold")).pack(side="left", padx=(0, 4))
+
+    def _show_overview(self) -> None:
+        """Every client at a glance: what it has, what was sent, how far behind To it is."""
+        for widget in self.overview_list.winfo_children():
+            widget.destroy()
+        end = self._selected(self.end_var)
+        if not self.settings.clients:
+            ctk.CTkLabel(self.overview_list, text="Clients of this project are listed here.", font=font(10), text_color=FAINT).grid(row=0, column=0, sticky="w", padx=8, pady=8)
+        for row, client in enumerate(self.settings.clients):
+            card = ctk.CTkFrame(self.overview_list, fg_color=CARD, corner_radius=10, border_width=1, border_color=BORDER)
+            card.grid(row=row, column=0, sticky="ew", padx=2, pady=3)
+            card.grid_columnconfigure(0, weight=1)
+            badges = [word for word, on in (("inactive", client.get("active", True) is False), ("offline", client.get("offline"))) if on]
+            title = client["name"] + (f"   ({', '.join(badges)})" if badges else "")
+            ctk.CTkLabel(card, text=title, font=font(11, "bold"), text_color=FAINT if "inactive" in badges else INK, anchor="w").grid(row=0, column=0, sticky="w", padx=10, pady=(6, 0))
+            history = client["history"]
+            installed = next((item for item in reversed(history) if item["status"] == "installed"), None)
+            pending = history[-1] if history and history[-1]["status"] == "generated" else None
+            parts = [f"Installed: {installed.get('version') or '?'} ({installed['end'][:8]}, {installed['status_at'][:10]})" if installed else "Nothing marked installed"]
+            if pending:
+                parts.append(f"sent {pending.get('version') or '?'} ({pending['end'][:8]}), waiting")
+            base = last_release(client)
+            color = TEXT
+            if base and end:
+                behind = commits_behind(self.repo, base["end"], end)
+                parts.append("up to date with To" if behind == 0 else f"{behind} commit(s) behind To" if behind is not None else "not on the way to To")
+                color = GOOD if behind == 0 else WARN
+            ctk.CTkLabel(card, text="   ·   ".join(parts), font=font(10), text_color=color, anchor="w", justify="left", wraplength=380).grid(row=1, column=0, sticky="w", padx=10)
+            buttons = ctk.CTkFrame(card, fg_color="transparent")
+            buttons.grid(row=2, column=0, sticky="w", padx=6, pady=(2, 6))
+            actions = [("History", lambda name=client["name"]: self._open_client_history(name), ACCENT)]
+            if pending:
+                actions.insert(0, ("Installed", lambda c=client: self._mark_sent_installed([c]), GOOD))
+            for text, command, color in actions:
+                ctk.CTkButton(buttons, text=text, command=command, width=40, height=24, corner_radius=7, fg_color="#F4F4F5", hover_color="#E4E4E7", text_color=color, font=font(10, "bold")).pack(side="left", padx=(0, 4))
+
+    def _open_client_history(self, name: str) -> None:
+        self._client_picked(name)
+        self.client_var.set(self.settings.client)
+        self.tabs.set("History")
+
+    def _mark_sent_installed(self, clients: list[dict]) -> None:
+        for client in clients:
+            if client["history"] and client["history"][-1]["status"] == "generated":
+                set_release_status(client["history"][-1], "installed")
+        self._history_changed()
+
+    def _mark_all_installed(self) -> None:
+        pending = [client for client in self.settings.clients if client["history"] and client["history"][-1]["status"] == "generated"]
+        if not pending:
+            messagebox.showinfo("Nothing to mark", "No client has a package waiting for confirmation.")
+            return
+        listing = "\n".join(f"{client['name']}: {client['history'][-1].get('version') or '?'} ({client['history'][-1]['end'][:8]})" for client in pending)
+        if messagebox.askyesno("Mark as Installed", f"Mark the package last sent to these clients as Installed?\n\n{listing}"):
+            self._mark_sent_installed(pending)
 
     def _history_changed(self) -> None:
         self.save_preferences()
@@ -1834,6 +1959,7 @@ class UpdatePackageApp(ctk.CTk):
         self._summary_job = None
         if not self.repo:
             return
+        self._show_overview()
         if self._refresh_installed:
             self._refresh_installed = False
             self.installed = installed_deployment(self.destination_var.get())
