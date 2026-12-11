@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8,6 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from update_package_gui import DEPLOYMENT_PRESETS, changed_paths, create_package, deployment_analysis, detect_version, find_repo, validate_destination, validate_env_variable, validate_version
+import updater_runtime
 from updater_runtime import (
     DeploymentError,
     apply_update,
@@ -15,7 +17,9 @@ from updater_runtime import (
     deployment_summary,
     deploy_update,
     installer_text,
+    latest_database_backup,
     migrations_started,
+    read_env_values,
     rollback_from,
     validate_environment,
 )
@@ -448,6 +452,8 @@ if mode == "boot-crash":
     print("include(vendor/composer/../../app/Providers/ReleaseNotesServiceProvider.php): Failed to open stream: No such file or directory")
     sys.exit(1)
 print("   INFO  Running migrations.")
+if Path("database/database.sqlite").exists():
+    Path("database/database.sqlite").write_text("migrated")
 if mode == "partial":
     print("  2026_12_01_000000_create_things_table ........ 3.10ms FAIL")
     sys.exit(1)
@@ -456,7 +462,7 @@ print("  2026_12_01_000000_create_things_table ........ 3.10ms DONE")
 
 
 class LaravelDeploymentTest(unittest.TestCase):
-    def deploy(self, mode: str, laravel: bool = True, commands: list[str] | None = None, artisan_file: bool = True):
+    def deploy(self, mode: str, laravel: bool = True, commands: list[str] | None = None, artisan_file: bool = True, env: str = "", sqlite: bool = False):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -470,6 +476,11 @@ class LaravelDeploymentTest(unittest.TestCase):
             (installation / "artisan").write_text(FAKE_ARTISAN, encoding="utf-8")
         (installation / "artisan-mode.txt").write_text(mode, encoding="utf-8")
         (installation / "app.txt").write_text("before", encoding="utf-8")
+        if env:
+            (installation / ".env").write_text(env, encoding="utf-8")
+        if sqlite:
+            (installation / "database").mkdir()
+            (installation / "database" / "database.sqlite").write_text("original", encoding="utf-8")
         payload = root / "payload.zip"
         with zipfile.ZipFile(payload, "w") as archive:
             archive.writestr("app.txt", "after")
@@ -536,6 +547,87 @@ class LaravelDeploymentTest(unittest.TestCase):
         self.assertTrue(error.database_applied)
         self.assertIn("manual database review may be required", str(error))
         self.assertEqual((installation / "app.txt").read_text(encoding="utf-8"), "before")
+
+    def test_sqlite_database_is_backed_up_and_restored_when_migrations_fail(self):
+        installation, error, progress = self.deploy("partial", env="DB_CONNECTION=sqlite\n", sqlite=True)
+
+        self.assertIsNotNone(error)
+        self.assertIn("database was restored", str(error))
+        self.assertNotIn("manual database review", str(error))
+        self.assertEqual((installation / "database" / "database.sqlite").read_text(encoding="utf-8"), "original")
+        backups = list((installation / ".update_studio" / "db-backups").glob("laravel-partial-*.sqlite"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(latest_database_backup(installation, "laravel-partial"), backups[0])
+
+    def test_successful_update_keeps_the_migrated_sqlite_database(self):
+        installation, error, _ = self.deploy("ok", env="DB_CONNECTION=sqlite\n", sqlite=True)
+
+        self.assertIsNone(error)
+        self.assertEqual((installation / "database" / "database.sqlite").read_text(encoding="utf-8"), "migrated")
+
+    def fake_mysql_tools(self, dump_fails: bool = False) -> Path:
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        record = folder / "calls.log"
+        (folder / "dump.py").write_text(
+            "import sys\n"
+            f"open({str(record)!r}, 'a').write('DUMP ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+            + ("sys.stderr.write('Access denied'); sys.exit(2)\n" if dump_fails else "")
+            + "path = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--result-file='))\n"
+            "open(path, 'w').write('CREATE TABLE users (id int);')\n",
+            encoding="utf-8",
+        )
+        (folder / "mysql.py").write_text(
+            "import sys\n"
+            f"log = open({str(record)!r}, 'a')\n"
+            "args = sys.argv[1:]\n"
+            "if '-e' in args:\n"
+            "    sql = args[args.index('-e') + 1]\n"
+            "    if sql.startswith('SELECT'):\n"
+            "        print('users\\tBASE TABLE'); print('things\\tBASE TABLE'); print('report_view\\tVIEW')\n"
+            "    else:\n"
+            "        log.write('EXEC ' + sql + '\\n')\n"
+            "else:\n"
+            "    log.write('IMPORT ' + sys.stdin.read() + '\\n')\n",
+            encoding="utf-8",
+        )
+        updater_runtime.MYSQL_TOOLS.update({
+            "mysqldump": [sys.executable, str(folder / "dump.py")],
+            "mysql": [sys.executable, str(folder / "mysql.py")],
+        })
+        self.addCleanup(updater_runtime.MYSQL_TOOLS.clear)
+        return record
+
+    MYSQL_ENV = 'DB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PORT=3306\nDB_DATABASE=sdae\nDB_USERNAME=root\nDB_PASSWORD="s3cret pass"\n'
+
+    def test_mysql_database_is_dumped_and_restored_without_the_password_on_the_command_line(self):
+        record = self.fake_mysql_tools()
+        installation, error, _ = self.deploy("partial", env=self.MYSQL_ENV)
+
+        self.assertIsNotNone(error)
+        self.assertIn("database was restored", str(error))
+        calls = record.read_text(encoding="utf-8")
+        self.assertIn("--single-transaction", calls)
+        self.assertNotIn("s3cret", calls)
+        self.assertIn("DROP TABLE IF EXISTS `things`;", calls)
+        self.assertIn("DROP VIEW IF EXISTS `report_view`;", calls)
+        self.assertIn("IMPORT CREATE TABLE users (id int);", calls)
+        self.assertLess(calls.index("EXEC"), calls.index("IMPORT"))
+
+    def test_failed_database_backup_refuses_the_update_before_changing_files(self):
+        self.fake_mysql_tools(dump_fails=True)
+        installation, error, _ = self.deploy("ok", env=self.MYSQL_ENV)
+
+        self.assertIsNotNone(error)
+        self.assertIn("Database backup failed, so nothing was changed", str(error))
+        self.assertEqual((installation / "app.txt").read_text(encoding="utf-8"), "before")
+        self.assertFalse((installation / ".update_backups" / "laravel-ok").exists())
+
+    def test_env_values_are_read_like_laravel(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / ".env"
+            path.write_text('A=plain\nB="quoted # not a comment"\nC=value # comment\nexport D=\'single\'\n# E=no\n', encoding="utf-8")
+            self.assertEqual(read_env_values(path), {"A": "plain", "B": "quoted # not a comment", "C": "value", "D": "single"})
 
     def test_migration_output_detection(self):
         self.assertTrue(migrations_started("   INFO  Running migrations.\n"))

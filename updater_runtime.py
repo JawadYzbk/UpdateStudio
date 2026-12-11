@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -56,6 +57,7 @@ INSTALLER_TEXT = {
         "rollback_question": "Restore backup:\n{name}\n\nContinue?", "rollback_done": "Rollback completed",
         "rollback_done_title": "Rollback complete", "rollback_success": "The previous files were restored.",
         "rollback_failed": "Rollback failed",
+        "restore_db_question": "Also restore the database from the backup taken before this update?\n{name}\n\nChanges made to the data since then will be lost.",
     },
     "ar": {
         "title": "تحديث التطبيق", "heading": "تحديث التطبيق",
@@ -88,6 +90,7 @@ INSTALLER_TEXT = {
         "rollback_question": "سيتم استعادة النسخة الاحتياطية:\n{name}\n\nهل تريد المتابعة؟",
         "rollback_done": "تمت استعادة النسخة السابقة", "rollback_done_title": "اكتملت الاستعادة",
         "rollback_success": "عادت ملفات التطبيق إلى حالتها السابقة.", "rollback_failed": "تعذرت استعادة النسخة السابقة",
+        "restore_db_question": "هل تريد أيضاً استعادة قاعدة البيانات من النسخة الاحتياطية المأخوذة قبل هذا التحديث؟\n{name}\n\nستُفقد التعديلات التي أُجريت على البيانات بعد ذلك.",
     },
 }
 
@@ -314,6 +317,182 @@ def run_command(command: str, installation: Path, log: DeploymentLog) -> None:
                 log.add(line.rstrip())
     if process.wait():
         raise DeploymentError(f"Command failed ({process.returncode}): {command}\n" + "\n".join(output))
+
+
+DB_BACKUP_DIR = "db-backups"
+DB_BACKUPS_KEPT = 5
+# Tests may point these at fake tools: {"mysqldump": [...], "mysql": [...]}.
+MYSQL_TOOLS: dict[str, list[str]] = {}
+MYSQL_SEARCH = (
+    "C:/wamp64/bin/mysql/*/bin", "C:/wamp64/bin/mariadb/*/bin", "C:/wamp/bin/mysql/*/bin",
+    "C:/wamp/bin/mariadb/*/bin", "C:/laragon/bin/mysql/*/bin", "C:/laragon/bin/mariadb/*/bin",
+    "C:/xampp/mysql/bin", "C:/Program Files/MySQL/*/bin", "C:/Program Files/MariaDB*/bin",
+)
+
+
+def read_env_values(path: Path) -> dict[str, str]:
+    values = {}
+    if not path.is_file():
+        return values
+    for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        name = name.strip().removeprefix("export ").strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        elif " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
+        values[name] = value
+    return values
+
+
+def find_mysql_tool(name: str) -> list[str] | None:
+    if name in MYSQL_TOOLS:
+        return list(MYSQL_TOOLS[name])
+    found = shutil.which(name)
+    if found:
+        return [found]
+    import glob
+    for pattern in MYSQL_SEARCH:
+        for folder in sorted(glob.glob(pattern), reverse=True):
+            candidate = Path(folder) / f"{name}.exe"
+            if candidate.is_file():
+                return [str(candidate)]
+    return None
+
+
+def _mysql_options(env: dict[str, str], folder: Path) -> Path:
+    """Connection settings in a temporary option file, so the password is not on a command line."""
+    def quote(value: str) -> str:
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    options = folder / "connection.cnf"
+    options.write_text(
+        "[client]\n"
+        f"host={quote(env.get('DB_HOST') or '127.0.0.1')}\n"
+        f"port={env.get('DB_PORT') or '3306'}\n"
+        f"user={quote(env.get('DB_USERNAME') or 'root')}\n"
+        f"password={quote(env.get('DB_PASSWORD', ''))}\n"
+        "default-character-set=utf8mb4\n",
+        encoding="utf-8",
+    )
+    return options
+
+
+def _run_tool(command: list[str], stdin=None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        command, stdin=stdin, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+    )
+
+
+def _sqlite_path(installation: Path, env: dict[str, str]) -> Path:
+    database = env.get("DB_DATABASE", "").strip()
+    if not database:
+        return installation / "database" / "database.sqlite"
+    path = Path(database)
+    return path if path.is_absolute() else installation / path
+
+
+def database_backup_dir(installation: Path) -> Path:
+    return installation / STUDIO_DIR / DB_BACKUP_DIR
+
+
+def backup_database(installation: Path, manifest: dict, log: DeploymentLog) -> Path | None:
+    """Back up the application's database before migrations run.
+
+    MySQL/MariaDB are dumped with mysqldump, SQLite is copied. When spatie/laravel-backup is
+    installed, its ``backup:run --only-db`` also runs so the app's own backups have a copy.
+    Returns the backup file used for automatic restore, or None when there is nothing to restore
+    from. A failed dump raises DeploymentError, before anything was changed.
+    """
+    env = read_env_values(installation / ".env")
+    connection = (env.get("DB_CONNECTION") or "").lower()
+    folder = database_backup_dir(installation)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = f"{manifest['package_id']}-{stamp}"
+    backup: Path | None = None
+    if connection in {"mysql", "mariadb"}:
+        dump = find_mysql_tool("mysqldump")
+        if not dump:
+            log.add("Database backup skipped: mysqldump was not found on this computer")
+        else:
+            backup = folder / f"{name}.sql"
+            log.add(f"Backing up database {env.get('DB_DATABASE', '')} to {backup}")
+            with tempfile.TemporaryDirectory(prefix="update-db-") as temp:
+                options = _mysql_options(env, Path(temp))
+                result = _run_tool([*dump, f"--defaults-extra-file={options}", "--single-transaction", "--triggers",
+                                    "--no-tablespaces", "--skip-lock-tables", f"--result-file={backup}", env.get("DB_DATABASE", "")])
+            if result.returncode or not backup.is_file():
+                backup.unlink(missing_ok=True)
+                raise DeploymentError(f"Database backup failed, so nothing was changed:\n{result.stderr.strip() or result.stdout.strip()}")
+            log.add(f"Database backup saved ({backup.stat().st_size // 1024} KB)")
+    elif connection == "sqlite":
+        source = _sqlite_path(installation, env)
+        if source.is_file():
+            backup = folder / f"{name}.sqlite"
+            shutil.copy2(source, backup)
+            log.add(f"Database backup saved: {backup}")
+    else:
+        log.add(f"Database backup skipped: connection '{connection or 'unknown'}' is not supported")
+    if (installation / "vendor" / "spatie" / "laravel-backup").is_dir():
+        try:
+            run_command("php artisan backup:run --only-db --disable-notifications", installation, log)
+        except DeploymentError as error:
+            log.add(f"spatie/laravel-backup could not make its own backup (continuing): {str(error).splitlines()[0]}")
+    old = sorted((path for path in folder.iterdir() if path.suffix in {".sql", ".sqlite"}), key=lambda path: path.stat().st_mtime)
+    for path in old[:-DB_BACKUPS_KEPT]:
+        if path != backup:
+            path.unlink(missing_ok=True)
+    return backup
+
+
+def restore_database(installation: Path, backup: Path, log: DeploymentLog) -> None:
+    """Put the database back to the state saved by ``backup_database``."""
+    env = read_env_values(installation / ".env")
+    if backup.suffix == ".sqlite":
+        target = _sqlite_path(installation, env)
+        shutil.copy2(backup, target)
+        log.add(f"Database restored from {backup}")
+        return
+    mysql = find_mysql_tool("mysql")
+    if not mysql:
+        raise RuntimeError("mysql was not found on this computer")
+    database = env.get("DB_DATABASE", "")
+    with tempfile.TemporaryDirectory(prefix="update-db-") as temp:
+        options = _mysql_options(env, Path(temp))
+        base = [*mysql, f"--defaults-extra-file={options}"]
+        listing = _run_tool([*base, "-N", "-B", "-e",
+                             "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = DATABASE()", database])
+        if listing.returncode:
+            raise RuntimeError(listing.stderr.strip() or "could not list the tables")
+        # Drop everything first: tables created by the failed migrations are not in the dump.
+        drops = ["SET FOREIGN_KEY_CHECKS=0;"]
+        for line in listing.stdout.splitlines():
+            if "\t" not in line:
+                continue
+            table, kind = line.split("\t", 1)
+            drops.append(f"DROP {'VIEW' if 'VIEW' in kind.upper() else 'TABLE'} IF EXISTS `{table.replace('`', '``')}`;")
+        if len(drops) > 1:
+            dropped = _run_tool([*base, "-e", " ".join(drops), database])
+            if dropped.returncode:
+                raise RuntimeError(dropped.stderr.strip() or "could not clear the database")
+        with backup.open("rb") as dump:
+            result = subprocess.run([*base, database], stdin=dump, capture_output=True, creationflags=CREATE_NO_WINDOW)
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode("utf-8", "replace").strip() or "the import failed")
+    log.add(f"Database restored from {backup}")
+
+
+def latest_database_backup(installation: Path, package_id: str) -> Path | None:
+    folder = database_backup_dir(installation)
+    if not folder.is_dir():
+        return None
+    matches = [path for path in folder.iterdir() if path.name.startswith(f"{package_id}-") and path.suffix in {".sql", ".sqlite"}]
+    return max(matches, key=lambda path: path.stat().st_mtime) if matches else None
 
 
 def health_check(profile: dict, log: DeploymentLog) -> None:
@@ -553,6 +732,7 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
     installation = installation.resolve()
     log = DeploymentLog(installation, progress)
     backup: Path | None = None
+    database_backup: Path | None = None
     database_applied = False
     maintenance_enabled = False
     try:
@@ -563,6 +743,10 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
         for command in profile_for(manifest).get("before_commands", []):
             run_command(command, installation, log)
             maintenance_enabled = maintenance_enabled or "artisan down" in command.lower()
+        if any("artisan migrate" in command.lower() for command in profile_for(manifest).get("after_commands", [])):
+            # Taken before any file changes (and after maintenance mode is on), so the dump
+            # matches the code that is still installed and no request writes in between.
+            database_backup = backup_database(installation, manifest, log)
         log.add("Backing up affected files and installing payload")
         backup = apply_update(installation, payload, manifest, log.add)
         included, deleted = affected_paths(installation, manifest)
@@ -599,7 +783,14 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
             rollback_from(installation, backup)
             log.add("Files rolled back successfully")
             shutil.rmtree(backup, ignore_errors=True)
-        if database_applied:
+        database_restored = False
+        if database_applied and database_backup:
+            try:
+                restore_database(installation, database_backup, log)
+                database_restored = True
+            except Exception as restore_error:
+                log.add(f"Could not restore the database automatically: {restore_error}")
+        if database_applied and not database_restored:
             log.add("Database migrations were already applied; manual database review may be required")
         if maintenance_enabled:
             try:
@@ -610,8 +801,11 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
         log.save()
         if isinstance(error, DeploymentError):
             error.database_applied = database_applied
-            if database_applied:
-                error.args = (f"{error}\n\nFiles rolled back successfully. Database migrations were already applied; manual database review may be required.",)
+            if database_restored:
+                error.args = (f"{error}\n\nFiles rolled back successfully. The database was restored from the backup taken before the update ({database_backup}).",)
+            elif database_applied:
+                kept = f" A backup from before the update is at {database_backup}." if database_backup else ""
+                error.args = (f"{error}\n\nFiles rolled back successfully. Database migrations were already applied; manual database review may be required.{kept}",)
             elif backup:
                 error.args = (f"{error}\n\nFiles rolled back successfully. No database migrations were run.",)
             raise
@@ -922,6 +1116,11 @@ class UpdaterApp(ctk.CTk):
                 return
             rollback_from(installation, backup)
             shutil.rmtree(backup)
+            database = latest_database_backup(installation, backup.name)
+            if database and messagebox.askyesno(self.t("rollback_title"), self.t("restore_db_question", name=ltr(database.name) if self.language == "ar" else database.name)):
+                log = DeploymentLog(installation)
+                restore_database(installation, database, log)
+                log.save()
             self.status_var.set(self.t("rollback_done"))
             messagebox.showinfo(self.t("rollback_done_title"), self.t("rollback_success"))
         except Exception as error:
