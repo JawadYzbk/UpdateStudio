@@ -9,11 +9,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from project_preferences import (
     PreferencesStore, ProjectSettings, add_client, find_client, last_release, normalize_remote, project_key,
-    release_entry, set_release_status,
+    release_entry, remove_client, rename_client, set_release_status,
 )
 from update_package_gui import (
     DEPLOYMENT_PRESETS,
     build_profile,
+    offline_commands,
     commit_after,
     commits_in_range,
     installed_deployment,
@@ -225,6 +226,46 @@ class ClientHistoryTest(unittest.TestCase):
             self.assertEqual(reloaded.client, "Office B")
             self.assertEqual([client["name"] for client in reloaded.clients], ["Office A", "Office B"])
             self.assertEqual(last_release(find_client(reloaded, "Office B")), release)
+
+    def test_clients_can_be_renamed_and_removed(self):
+        settings = ProjectSettings()
+        add_client(settings, "Office A")
+        add_client(settings, "Office B")
+        settings.client = "Office A"
+        rename_client(settings, "office a", "Head office")
+        self.assertEqual(settings.client, "Head office")
+        rename_client(settings, "Head office", "HEAD OFFICE")  # case-only rename of itself is fine
+        with self.assertRaises(ValueError):
+            rename_client(settings, "HEAD OFFICE", "office b")
+        with self.assertRaises(ValueError):
+            rename_client(settings, "HEAD OFFICE", " ")
+        remove_client(settings, "head office")
+        self.assertEqual(settings.client, "Office B")
+        self.assertEqual([client["name"] for client in settings.clients], ["Office B"])
+        with self.assertRaises(ValueError):
+            remove_client(settings, "missing")
+
+    def test_client_settings_shape_the_installer_profile(self):
+        settings = ProjectSettings(
+            profile="Custom", language="en", destination="C:/project-default",
+            before_commands=["php artisan down"],
+            after_commands=["composer install --no-dev", "npm ci", "php artisan migrate --force", "php artisan up"],
+        )
+        client = add_client(settings, "Offline office", "C:/wamp64/www/app")
+        client.update({"offline": True, "language": "ar"})
+        profile = build_profile(settings, "repo", client)
+        self.assertTrue(profile["offline"])
+        self.assertEqual(profile["language"], "ar")
+        self.assertEqual(profile["default_destination"], "C:/wamp64/www/app")
+        self.assertEqual(profile["after_commands"], ["php artisan migrate --force", "php artisan up"])
+        online = build_profile(settings, "repo", add_client(settings, "Online office"))
+        self.assertNotIn("offline", online)
+        self.assertEqual(online["language"], "en")
+        self.assertIn("npm ci", online["after_commands"])
+        self.assertEqual(offline_commands(["  NPM run build", "Composer install", "php artisan up"]), ["php artisan up"])
+        reloaded = ProjectSettings.from_dict(settings.to_dict())
+        self.assertTrue(find_client(reloaded, "offline office")["offline"])
+        self.assertEqual(find_client(reloaded, "offline office")["language"], "ar")
 
     def test_damaged_client_records_are_dropped(self):
         settings = ProjectSettings.from_dict({"clients": [

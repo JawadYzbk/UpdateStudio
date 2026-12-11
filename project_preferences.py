@@ -16,6 +16,7 @@ from pathlib import Path
 STORE_VERSION = 2
 RELEASE_STATUSES = ("generated", "installed", "failed")
 DEFAULT_CLIENT = "Default"
+CLIENT_LANGUAGES = ("", "en", "ar")
 PROTECTED_MODES = ("preserve_if_exists", "never_overwrite", "never_delete")
 PROTECTED_DEFAULTS = [
     {"path": ".env", "mode": "preserve_if_exists"},
@@ -171,7 +172,15 @@ def clean_clients(clients) -> list[dict]:
                     pass
             entry["status"] = release.get("status") if release.get("status") in RELEASE_STATUSES else "generated"
             history.append(entry)
-        cleaned.append({"name": name, "destination": str(client.get("destination", "")), "history": history})
+        cleaned.append({
+            "name": name,
+            "destination": str(client.get("destination", "")),
+            # Offline clients have no Composer or npm (nor internet): everything ships ready.
+            "offline": client.get("offline") is True,
+            # Installer language for this client; "" uses the project's language.
+            "language": client.get("language") if client.get("language") in CLIENT_LANGUAGES else "",
+            "history": history,
+        })
     return cleaned
 
 
@@ -185,9 +194,35 @@ def add_client(settings: ProjectSettings, name: str, destination: str = "") -> d
         raise ValueError("A client needs a name.")
     if find_client(settings, name):
         raise ValueError(f"A client named '{name}' already exists.")
-    client = {"name": name, "destination": destination, "history": []}
+    client = {"name": name, "destination": destination, "offline": False, "language": "", "history": []}
     settings.clients.append(client)
     return client
+
+
+def rename_client(settings: ProjectSettings, old: str, new: str) -> dict:
+    client = find_client(settings, old)
+    if client is None:
+        raise ValueError(f"No client named '{old}'.")
+    new = new.strip()
+    if not new:
+        raise ValueError("A client needs a name.")
+    other = find_client(settings, new)
+    if other is not None and other is not client:
+        raise ValueError(f"A client named '{new}' already exists.")
+    if settings.client.lower() == client["name"].lower():
+        settings.client = new
+    client["name"] = new
+    return client
+
+
+def remove_client(settings: ProjectSettings, name: str) -> None:
+    """Remove a client and its history; the first remaining client becomes the selected one."""
+    client = find_client(settings, name)
+    if client is None:
+        raise ValueError(f"No client named '{name}'.")
+    settings.clients.remove(client)
+    if settings.client.lower() == client["name"].lower():
+        settings.client = settings.clients[0]["name"] if settings.clients else ""
 
 
 def last_release(client: dict | None) -> dict | None:

@@ -18,7 +18,7 @@ import customtkinter as ctk
 
 from project_preferences import (
     PROTECTED_DEFAULTS, PROTECTED_MODES, PreferencesStore, ProjectSettings,
-    add_client, find_client, last_release, release_entry, set_release_status,
+    add_client, find_client, last_release, release_entry, remove_client, rename_client, set_release_status,
 )
 
 
@@ -229,8 +229,16 @@ def parse_lines(value: str) -> list[str]:
     return [item.strip() for item in re.split(r"[\n;]", value) if item.strip()]
 
 
-def build_profile(settings: ProjectSettings, repo_name: str) -> dict:
-    """The deployment profile embedded in the updater, from a project's saved settings."""
+OFFLINE_COMMAND_PREFIXES = ("composer ", "npm ", "npx ", "yarn ", "pnpm ")
+
+
+def offline_commands(commands: list[str]) -> list[str]:
+    """Commands an offline client can run: no package managers (they need the internet)."""
+    return [command for command in commands if not command.strip().lower().startswith(OFFLINE_COMMAND_PREFIXES)]
+
+
+def build_profile(settings: ProjectSettings, repo_name: str, client: dict | None = None) -> dict:
+    """The deployment profile embedded in the updater, from a project's (and client's) settings."""
     if settings.profile not in DEPLOYMENT_PRESETS:
         raise ValueError(f"Unknown recipe: {settings.profile}")
     preset = DEPLOYMENT_PRESETS[settings.profile]
@@ -262,6 +270,15 @@ def build_profile(settings: ProjectSettings, repo_name: str) -> dict:
         "default_destination": validate_destination(settings.destination),
         "language": settings.language if settings.language in INSTALLER_LANGUAGES.values() else "en",
     })
+    if client:
+        if client.get("language") in INSTALLER_LANGUAGES.values():
+            profile["language"] = client["language"]
+        if client.get("destination", "").strip():
+            profile["default_destination"] = validate_destination(client["destination"])
+        if client.get("offline"):
+            profile["offline"] = True
+            profile["before_commands"] = offline_commands(profile["before_commands"])
+            profile["after_commands"] = offline_commands(profile["after_commands"])
     return profile
 
 
@@ -820,6 +837,76 @@ class ProjectSettingsDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class ClientDialog(ctk.CTkToplevel):
+    """Name, install folder, installer language and offline mode of one client."""
+
+    LANGUAGES = {"Project default": "", **INSTALLER_LANGUAGES}
+
+    def __init__(self, master, client: dict, on_save) -> None:
+        super().__init__(master)
+        self.title(f"Client — {client['name']}")
+        self.geometry("620x380")
+        self.minsize(560, 360)
+        self.configure(fg_color=BG)
+        self.transient(master)
+        self.client = client
+        self.on_save = on_save
+        names = {code: name for name, code in self.LANGUAGES.items()}
+        self.name_var = tk.StringVar(value=client["name"])
+        self.destination_var = tk.StringVar(value=client.get("destination", ""))
+        self.language_var = tk.StringVar(value=names.get(client.get("language", ""), "Project default"))
+        self.offline_var = tk.BooleanVar(value=bool(client.get("offline")))
+        body = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14, border_width=1, border_color=BORDER)
+        body.pack(fill="both", expand=True, padx=18, pady=(14, 0))
+        body.grid_columnconfigure(1, weight=1)
+        rows = (
+            ("Name", lambda p: ctk.CTkEntry(p, textvariable=self.name_var, height=34), "For example the office or the server the application runs on."),
+            ("Install folder", self._folder, "The installer's default folder on this client's machine."),
+            ("Installer language", lambda p: ctk.CTkComboBox(p, variable=self.language_var, values=list(self.LANGUAGES), state="readonly", height=34), ""),
+        )
+        for index, (title, factory, helper) in enumerate(rows):
+            ctk.CTkLabel(body, text=title, font=font(11, "bold"), text_color=TEXT).grid(row=index * 2, column=0, sticky="nw", padx=(16, 16), pady=(12, 0))
+            factory(body).grid(row=index * 2, column=1, sticky="ew", padx=(0, 16), pady=(10, 0))
+            if helper:
+                ctk.CTkLabel(body, text=helper, font=font(10), text_color=FAINT, anchor="w").grid(row=index * 2 + 1, column=1, sticky="w")
+        offline = ctk.CTkFrame(body, fg_color="transparent")
+        offline.grid(row=6, column=0, columnspan=2, sticky="ew", padx=16, pady=(14, 10))
+        ctk.CTkSwitch(offline, text="Offline client", variable=self.offline_var, font=font(11, "bold"), text_color=TEXT, progress_color=ACCENT).pack(anchor="w")
+        ctk.CTkLabel(offline, text="No internet, Composer or npm: packages always ship public/build and the changed vendor packages,\nand composer / npm commands are left out of the installer.", font=font(10), text_color=FAINT, justify="left", anchor="w").pack(anchor="w", padx=(48, 0))
+        actions = ctk.CTkFrame(self, fg_color="transparent")
+        actions.pack(fill="x", padx=18, pady=14)
+        ctk.CTkButton(actions, text="Save client", command=self.save, height=38, fg_color=ACCENT, hover_color=ACCENT_HOVER, font=font(12, "bold")).pack(side="right")
+        secondary_button(actions, "Cancel", self.destroy, height=38).pack(side="right", padx=10)
+        self.after(50, lambda: (self.lift(), self.focus_force()))
+
+    def _folder(self, parent):
+        box = ctk.CTkFrame(parent, fg_color="transparent")
+        box.grid_columnconfigure(0, weight=1)
+        ctk.CTkEntry(box, textvariable=self.destination_var, height=34, placeholder_text="C:\\wamp64\\www\\app").grid(row=0, column=0, sticky="ew")
+        secondary_button(box, "Browse", self._browse, width=80).grid(row=0, column=1, padx=(8, 0))
+        return box
+
+    def _browse(self) -> None:
+        selected = filedialog.askdirectory(parent=self, initialdir=self.destination_var.get() or None, title="Install folder of this client")
+        if selected:
+            self.destination_var.set(os.path.normpath(selected))
+
+    def save(self) -> None:
+        values = {
+            "name": self.name_var.get().strip(),
+            "destination": self.destination_var.get().strip(),
+            "language": self.LANGUAGES.get(self.language_var.get(), ""),
+            "offline": self.offline_var.get(),
+        }
+        try:
+            validate_destination(values["destination"])
+            self.on_save(self.client, values)
+        except ValueError as error:
+            messagebox.showwarning("Check the client", str(error), parent=self)
+            return
+        self.destroy()
+
+
 class UpdatePackageApp(ctk.CTk):
     def __init__(self, store: PreferencesStore | None = None, repo: Path | None = None) -> None:
         super().__init__()
@@ -916,7 +1003,9 @@ class UpdatePackageApp(ctk.CTk):
         ctk.CTkLabel(clients, text="Client", font=font(11, "bold"), text_color=TEXT).grid(row=0, column=0, sticky="w", padx=(0, 12))
         self.client_combo = ctk.CTkComboBox(clients, variable=self.client_var, values=[], height=36, corner_radius=9, border_color="#D4D4D8", fg_color="#FAFAFA", button_color="#E4E4E7", button_hover_color="#D4D4D8", text_color=TEXT, state="readonly", command=self._client_picked, font=font(11), dropdown_font=font(11))
         self.client_combo.grid(row=0, column=1, sticky="ew")
-        secondary_button(clients, "+ New client", self.new_client, width=110, height=36).grid(row=0, column=2, padx=(8, 0))
+        secondary_button(clients, "+ New", self.new_client, width=64, height=36).grid(row=0, column=2, padx=(8, 0))
+        secondary_button(clients, "Edit…", self.edit_client, width=64, height=36).grid(row=0, column=3, padx=(6, 0))
+        ctk.CTkButton(clients, text="Remove", command=self.remove_current_client, width=70, height=36, corner_radius=9, fg_color="transparent", hover_color="#FEE2E2", border_width=1, border_color="#E4E4E7", text_color=BAD, font=font(11)).grid(row=0, column=4, padx=(6, 0))
         self.destination_entry = ctk.CTkEntry(installed, textvariable=self.destination_var, placeholder_text="Install folder, for example C:\\laragon\\www\\app", height=36, corner_radius=9, border_color="#D4D4D8", fg_color="#FAFAFA")
         self.destination_entry.grid(row=1, column=0, sticky="ew")
         secondary_button(installed, "Browse", self.choose_destination, width=80, height=36).grid(row=1, column=1, padx=(8, 0))
@@ -1161,13 +1250,16 @@ class UpdatePackageApp(ctk.CTk):
 
     def _show_deployment(self) -> None:
         settings = self.settings
-        language = next((name for name, code in INSTALLER_LANGUAGES.items() if code == settings.language), "English")
+        client = self._client() or {}
+        code = client.get("language") or settings.language
+        language = next((name for name, value in INSTALLER_LANGUAGES.items() if value == code), "English")
         health = f"health check {settings.health_url}" if settings.health_url else "no health check"
         extra = len(settings.before_commands) + len(settings.after_commands)
         services = len(settings.required_services) + len(DEPLOYMENT_PRESETS.get(settings.profile, {}).get("required_services", []))
         self.deployment_label.configure(text=(
             f"Deployment: {settings.profile} recipe{f' + {extra} extra command(s)' if extra else ''} · {language} installer · "
             f"{len(settings.protected_paths)} protected path(s) · {services} service check(s) · {health}"
+            + (" · OFFLINE client: no composer/npm, build and vendor changes shipped" if client.get("offline") else "")
         ))
 
     # ----- clients and release history ----------------------------------------------------
@@ -1195,6 +1287,7 @@ class UpdatePackageApp(ctk.CTk):
         self.installed = installed_deployment(client["destination"])
         self.save_preferences()
         self._show_history()
+        self._show_deployment()
         self.refresh_commits(default_range=True)
         self._schedule_summary()
 
@@ -1215,6 +1308,56 @@ class UpdatePackageApp(ctk.CTk):
         self.client_var.set(client["name"])
         self.settings.client = ""
         self._client_picked(client["name"])
+
+    def edit_client(self) -> None:
+        client = self._client()
+        if client is None:
+            return
+        self._collect_settings()
+        ClientDialog(self, client, self._client_saved)
+
+    def _client_saved(self, client: dict, values: dict) -> None:
+        rename_client(self.settings, client["name"], values["name"])
+        client.update({key: values[key] for key in ("destination", "language", "offline")})
+        self.client_combo.configure(values=[item["name"] for item in self.settings.clients])
+        self.client_var.set(client["name"])
+        self._loading = True
+        try:
+            self.destination_var.set(client["destination"])
+        finally:
+            self._loading = False
+        self.installed = installed_deployment(client["destination"])
+        self.save_preferences()
+        self._show_deployment()
+        self._show_history()
+        self._schedule_summary()
+        self.status_var.set(f"Client {client['name']} saved")
+
+    def remove_current_client(self) -> None:
+        client = self._client()
+        if client is None:
+            return
+        releases = len(client["history"])
+        if not messagebox.askyesno("Remove client", f"Remove {client['name']} and its {releases} release record(s)?\n\nPackage files on disk are kept."):
+            return
+        remove_client(self.settings, client["name"])
+        if not self.settings.clients:
+            add_client(self.settings, "Default")
+            self.settings.client = "Default"
+        current = self._client()
+        self.client_combo.configure(values=[item["name"] for item in self.settings.clients])
+        self.client_var.set(current["name"])
+        self._loading = True
+        try:
+            self.destination_var.set(current["destination"])
+        finally:
+            self._loading = False
+        self.installed = installed_deployment(current["destination"])
+        self.save_preferences()
+        self._show_deployment()
+        self._show_history()
+        self.refresh_commits(default_range=True)
+        self._schedule_summary()
 
     def _show_client(self) -> None:
         client = self._client()
@@ -1562,7 +1705,8 @@ class UpdatePackageApp(ctk.CTk):
             messagebox.showwarning("Choose an output folder", "Choose where the package should be written.")
             return
         try:
-            profile = build_profile(self.settings, self.repo.name)
+            client = self._client()
+            profile = build_profile(self.settings, self.repo.name, client)
             version = validate_version(self.version_var.get())
         except (KeyError, ValueError) as error:
             messagebox.showwarning("Check the settings", str(error))
@@ -1575,7 +1719,9 @@ class UpdatePackageApp(ctk.CTk):
         self._reset_log()
         self._append_log("Generation started")
         settings = self.settings
-        options = (settings.exclude_build, settings.complete_app, settings.extract, settings.create_exe, settings.output_dir, profile, version)
+        offline = bool(profile.get("offline"))
+        exclude_build = settings.exclude_build and not offline
+        options = (exclude_build, settings.complete_app, settings.extract, settings.create_exe, settings.output_dir, profile, version)
         threading.Thread(target=self._generate, args=(self.repo, start, end, options), daemon=True).start()
 
     def _generate(self, repo: Path, start: str, end: str, options: tuple) -> None:
