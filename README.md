@@ -256,6 +256,32 @@ deployment it replaces an existing version value in `.env`. The variable name
 is configurable in Studio and defaults to `APP_VERSION`. The updater does not
 add the variable when absent and restores its old value on rollback.
 
+### Version check
+
+Each package records the commit the client must have for it to apply (the
+commit just before **From**). Before changing anything, the updater compares it
+with the installed commit in `.update_studio/deployment.json`:
+
+- a different installed version: the updater explains that installing would mix
+  two versions and changed nothing; the person installing can still choose
+  **Install anyway** (the default answer is No);
+- the update is already installed: it says so and changes nothing.
+
+Installations without a record (installed before Update Studio) and **Complete
+app** packages, which fit any version, are not checked.
+
+### Interrupted updates (power cuts)
+
+While an update runs, the updater keeps `.update_studio/update-in-progress.json`
+(written to disk immediately, and updated at each stage). Only a successful
+update or a completed rollback removes it. If the power goes off or the computer
+crashes during an update, the marker is still there next time: the updater says
+the previous update did not finish and offers to restore the application. That
+puts back the files from the update's backup, restores the database if the
+update had reached the migrations, clears Laravel's cached bootstrap files and
+takes the application out of maintenance mode. No new update installs until
+that is done. An update that had finished before the cut is left as it is.
+
 ### Database backup
 
 When the installer will run `php artisan migrate`, it first backs up the

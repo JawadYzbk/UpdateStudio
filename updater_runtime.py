@@ -56,6 +56,14 @@ INSTALLER_TEXT = {
         "about_heading": "Deployment environment", "about_help": "Laravel and runtime diagnostics from the installed application.",
         "about_failed": "Laravel diagnostics failed", "copy": "Copy", "close": "Close", "copied": "Copied to clipboard",
         "rollback_title": "Rollback update",
+        "base_mismatch": "This update is for the version with commit {expected}, but this computer has {installed}. Installing it would mix two versions of the application, so nothing was changed.\n\nAsk for an update made for this computer.",
+        "already_installed": "This update is already installed on this computer ({version}). Nothing was changed.",
+        "install_anyway": "\n\nInstall it anyway? Only do this if you were told to.",
+        "interrupted_title": "The previous update did not finish",
+        "interrupted_question": "The update {name}, started {started}, did not finish (for example, the power went off).\n\nRestore the application to how it was before that update now?",
+        "interrupted_blocked": "The previous update ({name}) did not finish. Open the updater again and answer Yes to restore the application first.",
+        "recovered": "The application was restored to how it was before the unfinished update. You can install the update again now.",
+        "recover_failed": "Could not restore automatically",
         "rollback_question": "Restore backup:\n{name}\n\nContinue?", "rollback_done": "Rollback completed",
         "rollback_done_title": "Rollback complete", "rollback_success": "The previous files were restored.",
         "rollback_failed": "Rollback failed",
@@ -89,6 +97,14 @@ INSTALLER_TEXT = {
         "about_heading": "بيئة تشغيل التطبيق", "about_help": "تفاصيل إطار العمل وبيئة التشغيل في النسخة المثبتة.",
         "about_failed": "تعذر قراءة معلومات التطبيق", "copy": "نسخ", "close": "إغلاق", "copied": "تم النسخ",
         "rollback_title": "استعادة النسخة السابقة",
+        "base_mismatch": "هذا التحديث مُعَدّ للإصدار ذي الرمز {expected}، لكن هذا الجهاز عليه {installed}. تثبيته سيخلط بين إصدارين من التطبيق، لذلك لم يتم تغيير أي شيء.\n\nاطلب تحديثاً مُعَدّاً لهذا الجهاز.",
+        "already_installed": "هذا التحديث مثبت مسبقاً على هذا الجهاز ({version}). لم يتم تغيير أي شيء.",
+        "install_anyway": "\n\nهل تريد تثبيته رغم ذلك؟ لا تفعل ذلك إلا إذا طُلب منك.",
+        "interrupted_title": "التحديث السابق لم يكتمل",
+        "interrupted_question": "التحديث {name} الذي بدأ في {started} لم يكتمل (مثلاً بسبب انقطاع الكهرباء).\n\nهل تريد الآن إعادة التطبيق إلى ما كان عليه قبل هذا التحديث؟",
+        "interrupted_blocked": "التحديث السابق ({name}) لم يكتمل. افتح برنامج التحديث مرة أخرى وأجب بنعم لاستعادة التطبيق أولاً.",
+        "recovered": "تمت إعادة التطبيق إلى ما كان عليه قبل التحديث الذي لم يكتمل. يمكنك تثبيت التحديث من جديد الآن.",
+        "recover_failed": "تعذرت الاستعادة التلقائية",
         "rollback_question": "سيتم استعادة النسخة الاحتياطية:\n{name}\n\nهل تريد المتابعة؟",
         "rollback_done": "تمت استعادة النسخة السابقة", "rollback_done_title": "اكتملت الاستعادة",
         "rollback_success": "عادت ملفات التطبيق إلى حالتها السابقة.", "rollback_failed": "تعذرت استعادة النسخة السابقة",
@@ -875,14 +891,26 @@ def write_deployment_metadata(installation: Path, manifest: dict) -> Path:
     return path
 
 
-def deploy_update(installation: Path, payload: Path, manifest: dict, progress=None) -> tuple[Path, Path]:
+def deploy_update(installation: Path, payload: Path, manifest: dict, progress=None, force: bool = False) -> tuple[Path, Path]:
+    """Install the update. ``force`` installs a package built for another installed version."""
     installation = installation.resolve()
     log = DeploymentLog(installation, progress)
     backup: Path | None = None
     database_backup: Path | None = None
     database_applied = False
     maintenance_enabled = False
+    marker: dict | None = None
+    language = profile_for(manifest).get("language", "en")
     try:
+        unfinished = interrupted_update(installation)
+        if unfinished is not None:
+            raise DeploymentError(installer_text(language, "interrupted_blocked", name=unfinished.get("package_id", "?")))
+        kind, message = base_check(installation, manifest)
+        if kind == "installed" or (kind == "mismatch" and not force):
+            raise DeploymentError(message)
+        if kind == "mismatch":
+            log.add(f"Installed commit {installed_record(installation).get('commit', '')[:8]} is not this update's base "
+                    f"{manifest.get('base', '')[:8]}; installing anyway as confirmed")
         missing = validate_environment(installation, manifest)
         if missing:
             raise DeploymentError("Missing required environment variables: " + ", ".join(missing))
@@ -896,6 +924,15 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
             )
         if manifest.get("vendor_delta"):
             log.add(f"Vendor check passed: {len(manifest['vendor_delta'].get('packages', {}))} changed package(s) will be replaced")
+        # From here on the installation changes: leave a marker that only success or a completed
+        # rollback removes, so an update cut off by a power failure is found and undone next time.
+        marker = {
+            "package_id": manifest["package_id"], "start": manifest.get("start", ""), "end": manifest.get("end", ""),
+            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"), "stage": "before",
+            "maintenance": any("artisan down" in command.lower() for command in profile_for(manifest).get("before_commands", [])),
+            "database_backup": "",
+        }
+        _write_marker(installation, marker)
         for command in profile_for(manifest).get("before_commands", []):
             run_command(command, installation, log)
             maintenance_enabled = maintenance_enabled or "artisan down" in command.lower()
@@ -903,6 +940,8 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
             # Taken before any file changes (and after maintenance mode is on), so the dump
             # matches the code that is still installed and no request writes in between.
             database_backup = backup_database(installation, manifest, log)
+        marker.update(stage="files", database_backup=str(database_backup or ""))
+        _write_marker(installation, marker)
         log.add("Backing up affected files and installing payload")
         backup = apply_update(installation, payload, manifest, log.add)
         included, deleted = affected_paths(installation, manifest)
@@ -916,6 +955,8 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
         if is_laravel_installation(installation, manifest):
             removed = clear_laravel_bootstrap_cache(installation)
             log.add(f"Cleared cached bootstrap files: {', '.join(removed)}" if removed else "No cached bootstrap files to clear")
+        marker["stage"] = "commands"
+        _write_marker(installation, marker)
         for command in profile_for(manifest).get("after_commands", []):
             migrate = "artisan migrate" in command.lower()
             try:
@@ -932,6 +973,7 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
                 log.add(f"{len(manifest.get('migrations', []))} migrations applied")
         health_check(profile_for(manifest), log)
         write_deployment_metadata(installation, manifest)
+        _clear_marker(installation)
         log.add("Deployment successful")
         return backup, log.save()
     except Exception as error:
@@ -953,6 +995,8 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
                 run_command("php artisan up", installation, log)
             except Exception as recovery_error:
                 log.add(f"Could not disable maintenance mode: {recovery_error}")
+        if marker is not None:
+            _clear_marker(installation)  # rolled back above; a crash before this keeps the marker
         log.add(f"Deployment failed: {error}")
         log.save()
         if isinstance(error, DeploymentError):
@@ -966,6 +1010,108 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
                 error.args = (f"{error}\n\nFiles rolled back successfully. No database migrations were run.",)
             raise
         raise DeploymentError(str(error), database_applied) from error
+
+
+IN_PROGRESS_FILE = "update-in-progress.json"
+
+
+def installed_record(installation: Path) -> dict:
+    """What .update_studio/deployment.json says is installed, or {} when there is no readable record."""
+    try:
+        data = json.loads((installation / STUDIO_DIR / "deployment.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def base_check(installation: Path, manifest: dict) -> tuple[str, str]:
+    """Whether this package fits what is installed: ("", "") when it does, else (kind, message).
+
+    kind is "installed" when this update is already there, or "mismatch" when the installed
+    commit is not the one the package was built on (a delta applied to another version mixes
+    two versions). Without a record of what is installed, or for a complete-app package that
+    has no base, nothing can be checked and the package fits.
+    """
+    language = profile_for(manifest).get("language", "en")
+    shown = ltr if language == "ar" else str
+    installed = installed_record(installation)
+    commit = str(installed.get("commit", ""))
+    if commit and commit == manifest.get("end"):
+        return "installed", installer_text(language, "already_installed", version=shown(f"{installed.get('version') or ''} {commit[:8]}".strip()))
+    expected = manifest.get("base", "")
+    if expected and commit and commit != expected:
+        return "mismatch", installer_text(language, "base_mismatch", expected=shown(expected[:8]),
+                                          installed=shown(f"{installed.get('version') or '?'} ({commit[:8]})"))
+    return "", ""
+
+
+def interrupted_update(installation: Path) -> dict | None:
+    """The marker an update leaves while it runs; still there means it never finished."""
+    path = installation / STUDIO_DIR / IN_PROGRESS_FILE
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_marker(installation: Path, marker: dict) -> None:
+    path = installation / STUDIO_DIR / IN_PROGRESS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump(marker, handle, ensure_ascii=False, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())  # survive a power cut right after this point
+    os.replace(temporary, path)
+
+
+def _clear_marker(installation: Path) -> None:
+    (installation / STUDIO_DIR / IN_PROGRESS_FILE).unlink(missing_ok=True)
+
+
+def recover_interrupted(installation: Path, log: DeploymentLog) -> str:
+    """Undo an update that stopped half way (power cut, crash): files, database, cache, maintenance.
+
+    Returns "nothing", "finished" (it had completed; only the marker was left) or "restored".
+    """
+    installation = installation.resolve()
+    marker = interrupted_update(installation)
+    if marker is None:
+        return "nothing"
+    log.add(f"Recovering the unfinished update {marker.get('package_id', '?')} (started {marker.get('started_at', '?')})")
+    if marker.get("end") and installed_record(installation).get("commit") == marker.get("end"):
+        log.add("That update had finished; nothing to restore")
+        _clear_marker(installation)
+        log.save()
+        return "finished"
+    package_id = str(marker.get("package_id", ""))
+    backup = safe_path(installation / BACKUP_DIR, package_id) if package_id else None
+    if backup and (backup / "rollback.json").is_file():
+        rollback_from(installation, backup)
+        shutil.rmtree(backup, ignore_errors=True)
+        log.add("Files restored from the backup taken before the update")
+    elif backup and backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
+        log.add("The update stopped while backing up; no application files had been changed")
+    database = str(marker.get("database_backup", ""))
+    if database and marker.get("stage") == "commands" and Path(database).is_file():
+        restore_database(installation, Path(database), log)
+    if is_laravel_installation(installation, {}):
+        removed = clear_laravel_bootstrap_cache(installation)
+        if removed:
+            log.add(f"Cleared cached bootstrap files: {', '.join(removed)}")
+    if marker.get("maintenance"):
+        try:
+            run_command("php artisan up", installation, log)
+        except Exception as error:
+            log.add(f"Could not disable maintenance mode: {error}")
+    _clear_marker(installation)
+    log.add("Recovered from the unfinished update")
+    log.save()
+    return "restored"
 
 
 def latest_backup(installation: Path) -> Path:
@@ -999,6 +1145,7 @@ class UpdaterApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
         self.configure(fg_color="#F3F6FA")
         self._build()
+        self.after(400, self.check_interrupted)
 
     def t(self, key: str, **values) -> str:
         return installer_text(self.language, key, **values)
@@ -1094,6 +1241,7 @@ class UpdaterApp(ctk.CTk):
         if selected:
             self.installation_var.set(selected)
             self.show_preview()
+            self.check_interrupted()
 
     def installation(self) -> Path:
         if not self.installation_var.get().strip():
@@ -1225,11 +1373,49 @@ class UpdaterApp(ctk.CTk):
         self.live_log.see("end")
         self.live_log.configure(state="disabled")
 
+    def check_interrupted(self) -> bool:
+        """Offer to undo an update that never finished. True when it is safe to go on."""
+        try:
+            installation = self.installation()
+        except ValueError:
+            return True
+        marker = interrupted_update(installation) if installation.is_dir() else None
+        if marker is None:
+            return True
+        shown = ltr if self.language == "ar" else str
+        question = self.t("interrupted_question", name=shown(marker.get("package_id", "?")),
+                          started=shown(str(marker.get("started_at", "?"))[:16].replace("T", " ")))
+        if not messagebox.askyesno(self.t("interrupted_title"), question, icon="warning"):
+            return False
+        try:
+            self.status_var.set(self.t("validating"))
+            self.update_idletasks()
+            recover_interrupted(installation, DeploymentLog(installation, self._queue_live_log))
+        except Exception as error:
+            self.status_var.set(self.t("recover_failed"))
+            messagebox.showerror(self.t("recover_failed"), str(error))
+            return False
+        self.status_var.set(self.t("ready"))
+        self.show_preview()
+        messagebox.showinfo(self.t("interrupted_title"), self.t("recovered"))
+        return True
+
     def install(self) -> None:
         try:
             installation = self.installation()
+            if not self.check_interrupted():
+                return
             self.show_preview()
             manifest = self.selected_manifest()
+            force = False
+            kind, message = base_check(installation, manifest)
+            if kind == "installed":
+                messagebox.showinfo(self.t("review_title"), message)
+                return
+            if kind == "mismatch":
+                if not messagebox.askyesno(self.t("review_title"), message + self.t("install_anyway"), icon="warning", default="no"):
+                    return
+                force = True
             commands = profile_for(manifest).get("before_commands", []) + profile_for(manifest).get("after_commands", [])
             summary = deployment_summary(installation, manifest, self.language)
             command_summary = "\n".join(f"• {ltr(command) if self.language == 'ar' else command}" for command in commands) or self.t("no_commands")
@@ -1239,13 +1425,13 @@ class UpdaterApp(ctk.CTk):
             self.install_button.configure(state="disabled", text=self.t("deploying"))
             self._reset_live_log()
             self.details.set(self.log_tab_name)
-            threading.Thread(target=self._install_worker, args=(installation, manifest), daemon=True).start()
+            threading.Thread(target=self._install_worker, args=(installation, manifest, force), daemon=True).start()
         except Exception as error:
             self._install_failed(str(error))
 
-    def _install_worker(self, installation: Path, manifest: dict) -> None:
+    def _install_worker(self, installation: Path, manifest: dict, force: bool = False) -> None:
         try:
-            backup, log = deploy_update(installation, self.payload, manifest, self._queue_live_log)
+            backup, log = deploy_update(installation, self.payload, manifest, self._queue_live_log, force)
             self.after(0, self._install_succeeded, backup, log)
         except Exception as error:
             self.after(0, self._install_failed, str(error))

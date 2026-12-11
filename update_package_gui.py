@@ -603,8 +603,13 @@ def package_manifest(
     warnings: list[str] | None = None,
     replace_directories: list[str] | None = None,
     vendor_delta: dict | None = None,
+    base: str = "",
 ) -> dict:
-    """The update manifest the updater reads, for a verified package archive."""
+    """The update manifest the updater reads, for a verified package archive.
+
+    ``base`` is the commit the client must have for this package to apply (the parent of
+    ``start``); the updater refuses the package on another version. "" skips that check.
+    """
     with zipfile.ZipFile(zip_path) as archive:
         included = sorted(name for name in archive.namelist() if not name.endswith("/"))
     manifest = {
@@ -614,6 +619,7 @@ def package_manifest(
         "title": "Application Update",
         "start": start,
         "end": end,
+        "base": base,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "included": included,
         "deleted": deleted_path.read_text(encoding="utf-8").splitlines() if deleted_path else [],
@@ -719,11 +725,13 @@ def build_release(repo: Path, start: str, end: str, options: tuple, log) -> tupl
         lines.append(f"Folder: {folder_path}")
     if deleted_path:
         lines.append(f"Delete manifest: {deleted_path}")
+    # What the client must have installed for this package to fit; a complete app fits any.
+    base = "" if complete_app else resolve_commit(repo, f"{start}^")
     write_update, build_exe = package_outputs(small, create_exe, has_runtime)
     output = str(zip_path)
     if write_update:
         manifest = package_manifest(zip_path, deleted_path, start, end, profile, version, changes, migrations,
-                                    dependencies, warnings, replace_directories, vendor)
+                                    dependencies, warnings, replace_directories, vendor, base)
         package_file = write_package_file(Path(output_dir), zip_path, manifest)
         artifacts.append(str(package_file))
         output = str(package_file)
@@ -738,7 +746,7 @@ def build_release(repo: Path, start: str, end: str, options: tuple, log) -> tupl
         exe = build_updater_exe(
             Path(output_dir), zip_path, deleted_path, start, end,
             profile, version, changes, migrations, dependencies, warnings,
-            log, replace_directories, vendor,
+            log, replace_directories, vendor, base,
         )
         log("Updater EXE created")
         lines.append(f"Auto-updater: {exe}")
@@ -862,10 +870,11 @@ def build_updater_exe(
     progress=None,
     replace_directories: list[str] | None = None,
     vendor_delta: dict | None = None,
+    base: str = "",
 ) -> Path:
     progress = progress or (lambda _message: None)
     manifest = package_manifest(zip_path, deleted_path, start, end, profile, version, changes, migrations,
-                                dependencies, warnings, replace_directories, vendor_delta)
+                                dependencies, warnings, replace_directories, vendor_delta, base)
     source, fonts = _updater_sources()
     arabic = bool(profile and profile.get("language") == "ar")
     if arabic and not all(path.is_file() for path in fonts):

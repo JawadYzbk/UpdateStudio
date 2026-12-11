@@ -21,7 +21,10 @@ from updater_runtime import (
     deploy_update,
     installer_text,
     latest_database_backup,
+    base_check,
     install_updater_copy,
+    interrupted_update,
+    recover_interrupted,
     load_package_file,
     locate_package,
     migrations_started,
@@ -555,6 +558,85 @@ class SmallPackageFileTest(unittest.TestCase):
             os.utime(older, (1, 1))
             self.assertEqual(locate_package(["updater.exe"], folder), newer)
             self.assertEqual(locate_package(["updater.exe", str(older)], folder), older)
+
+
+class VersionCheckAndRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        zip_path = root / "update-aaaa-bbbb.zip"
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            archive.writestr("app.txt", "after")
+        manifest = package_manifest(zip_path, None, "s" * 40, "e" * 40, {"before_commands": [], "after_commands": []}, "2.0.0", base="b" * 40)
+        self.manifest, self.payload = load_package_file(write_package_file(root, zip_path, manifest), root / "work")
+        self.app = root / "app"
+        (self.app / ".update_studio").mkdir(parents=True)
+        (self.app / "app.txt").write_text("before", encoding="utf-8")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def installed(self, commit):
+        (self.app / ".update_studio" / "deployment.json").write_text(json.dumps({"commit": commit, "version": "1.0.0"}), encoding="utf-8")
+
+    def test_package_for_another_version_is_refused_unless_forced(self):
+        self.assertEqual(self.manifest["base"], "b" * 40)
+        self.installed("c" * 40)
+        kind, message = base_check(self.app, self.manifest)
+        self.assertEqual(kind, "mismatch")
+        self.assertIn("cccccccc", message)
+        with self.assertRaisesRegex(DeploymentError, "mix two versions"):
+            deploy_update(self.app, self.payload, self.manifest)
+        self.assertEqual((self.app / "app.txt").read_text(encoding="utf-8"), "before")
+        self.assertIsNone(interrupted_update(self.app))
+        deploy_update(self.app, self.payload, self.manifest, force=True)
+        self.assertEqual((self.app / "app.txt").read_text(encoding="utf-8"), "after")
+        self.assertEqual(base_check(self.app, self.manifest)[0], "installed")
+
+    def test_matching_or_unknown_installed_version_fits(self):
+        self.assertEqual(base_check(self.app, self.manifest), ("", ""))  # no record: cannot check
+        self.installed("b" * 40)
+        self.assertEqual(base_check(self.app, self.manifest), ("", ""))
+        self.assertEqual(base_check(self.app, dict(self.manifest, base="")), ("", ""))  # complete app
+        deploy_update(self.app, self.payload, self.manifest)
+        self.assertEqual(json.loads((self.app / ".update_studio" / "deployment.json").read_text(encoding="utf-8"))["commit"], "e" * 40)
+        self.assertIsNone(interrupted_update(self.app))
+
+    def cut_power_during_update(self):
+        original = updater_runtime.write_deployment_metadata
+        def power_cut(*args, **kwargs):
+            raise SystemExit("power cut")  # not an Exception: no rollback runs, like a real power failure
+        updater_runtime.write_deployment_metadata = power_cut
+        try:
+            with self.assertRaises(SystemExit):
+                deploy_update(self.app, self.payload, self.manifest)
+        finally:
+            updater_runtime.write_deployment_metadata = original
+
+    def test_unfinished_update_is_found_blocked_and_undone(self):
+        self.installed("b" * 40)
+        self.cut_power_during_update()
+        self.assertEqual((self.app / "app.txt").read_text(encoding="utf-8"), "after")  # half way
+        marker = interrupted_update(self.app)
+        self.assertEqual((marker["package_id"], marker["stage"]), (self.manifest["package_id"], "commands"))
+        with self.assertRaisesRegex(DeploymentError, "did not finish"):
+            deploy_update(self.app, self.payload, self.manifest)
+        log = updater_runtime.DeploymentLog(self.app)
+        self.assertEqual(recover_interrupted(self.app, log), "restored")
+        self.assertEqual((self.app / "app.txt").read_text(encoding="utf-8"), "before")
+        self.assertIsNone(interrupted_update(self.app))
+        self.assertFalse((self.app / updater_runtime.BACKUP_DIR / self.manifest["package_id"]).exists())
+        self.assertEqual(recover_interrupted(self.app, log), "nothing")
+        deploy_update(self.app, self.payload, self.manifest)  # and the update installs normally afterwards
+        self.assertEqual((self.app / "app.txt").read_text(encoding="utf-8"), "after")
+
+    def test_update_that_finished_before_the_cut_is_left_alone(self):
+        self.installed("b" * 40)
+        deploy_update(self.app, self.payload, self.manifest)
+        updater_runtime._write_marker(self.app, {"package_id": self.manifest["package_id"], "end": "e" * 40, "stage": "commands"})
+        self.assertEqual(recover_interrupted(self.app, updater_runtime.DeploymentLog(self.app)), "finished")
+        self.assertEqual((self.app / "app.txt").read_text(encoding="utf-8"), "after")
+        self.assertIsNone(interrupted_update(self.app))
 
 
 class LaravelDeploymentTest(unittest.TestCase):
