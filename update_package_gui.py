@@ -684,6 +684,108 @@ def package_outputs(small: bool, create_exe: bool, client_runtime: int) -> tuple
     return write_update, create_exe or (small and not write_update)
 
 
+def build_release(repo: Path, start: str, end: str, options: tuple, log) -> tuple[list[str], dict]:
+    """Build one package for one client and return (result lines, release record).
+
+    Runs in a worker thread: it only uses its arguments, never the window or the saved settings.
+    """
+    exclude_build, complete_app, extract, create_exe, output_dir, profile, version, offline, small, has_runtime, client_name = options
+    log(f"Analyzing commits {start[:8]} → {end[:8]}")
+    vendor = None
+    with tempfile.TemporaryDirectory(prefix="update-vendor-") as staging:
+        if offline and not complete_app:
+            changed, removed, touched = composer_changes(repo, start, end)
+            if touched:
+                log(f"Offline client: composer files changed ({len(changed)} package(s) changed, {len(removed)} removed)")
+                vendor = build_vendor_delta(repo, end, changed, removed, Path(staging), log)
+                log(f"Vendor for the offline client: {len(vendor['files'])} file(s) in {len(vendor['replace'])} folder(s)")
+        log("Creating and verifying package archive")
+        zip_path, folder_path, deleted_path, count = create_package(repo, Path(output_dir), start, end, exclude_build, extract, complete_app, vendor)
+    log(f"Verified package archive ({count} files)")
+    with zipfile.ZipFile(zip_path) as archive:
+        archived = [name for name in archive.namelist() if not name.endswith("/")]
+    replace_directories = replacement_directories_for(archived, complete_app, vendor)
+    included, _ = changed_paths(repo, start, end)
+    _, dependencies, warnings = deployment_analysis(included, exclude_build)
+    if vendor:
+        warnings = [warning for warning in warnings if not warning.startswith("composer.lock changed")]
+        warnings.append(f"Offline: {len(vendor['packages'])} changed vendor package(s) are shipped; Composer is not needed on the client")
+    migrations = added_migrations(repo, start, end)
+    changes = change_details(repo, start, end)
+    log(f"Detected {len(migrations)} new migrations and {len(dependencies)} dependency manifests")
+    lines = [f"ZIP: {zip_path}", f"Files: {count}"]
+    artifacts = [str(path) for path in (zip_path, folder_path, deleted_path) if path]
+    if folder_path:
+        lines.append(f"Folder: {folder_path}")
+    if deleted_path:
+        lines.append(f"Delete manifest: {deleted_path}")
+    write_update, build_exe = package_outputs(small, create_exe, has_runtime)
+    output = str(zip_path)
+    if write_update:
+        manifest = package_manifest(zip_path, deleted_path, start, end, profile, version, changes, migrations,
+                                    dependencies, warnings, replace_directories, vendor)
+        package_file = write_package_file(Path(output_dir), zip_path, manifest)
+        artifacts.append(str(package_file))
+        output = str(package_file)
+        log(f"Update file created ({package_file.stat().st_size / 1e6:.1f} MB)")
+        lines.append(f"Update file: {package_file} ({package_file.stat().st_size / 1e6:.1f} MB)")
+        lines.append(f"{client_name} has updater v{RUNTIME_VERSION}: send only this file; double-clicking it installs the update.")
+    elif build_exe and small:
+        log(f"{client_name} has no updater v{RUNTIME_VERSION} yet: one self-contained EXE this time")
+        lines.append(f"First update for {client_name} with updater v{RUNTIME_VERSION}: send this one EXE. It also installs the updater, "
+                     "so once you mark it Installed, the next updates are small .usupdate files.")
+    if build_exe:
+        exe = build_updater_exe(
+            Path(output_dir), zip_path, deleted_path, start, end,
+            profile, version, changes, migrations, dependencies, warnings,
+            log, replace_directories, vendor,
+        )
+        log("Updater EXE created")
+        lines.append(f"Auto-updater: {exe}")
+        artifacts.append(str(exe))
+        output = output if write_update else str(exe)
+    if migrations:
+        lines.append(f"Migrations: {len(migrations)}")
+    lines.extend(f"Warning: {warning}" for warning in warnings)
+    release = release_entry(start, end, version, count, len(migrations), output)
+    release["artifacts"] = artifacts
+    release["kind"] = "update" if write_update else "exe" if build_exe else "zip"
+    release["runtime"] = RUNTIME_VERSION if write_update or build_exe else 0
+    return lines, release
+
+
+def plan_batch(settings: ProjectSettings, repo: Path, end: str) -> list[dict]:
+    """One row per client for "Send to all": where its package starts, or why it is skipped.
+
+    A client's package starts right after its last release. Clients with no release, or whose
+    last release is not on the way to ``end``, are skipped rather than guessed: a package built
+    for an unknown installation is how updates fail.
+    """
+    rows = []
+    for client in settings.clients:
+        row = {"client": client["name"], "start": "", "skip": "", "kind": ""}
+        rows.append(row)
+        release = last_release(client)
+        if release is None:
+            row["skip"] = "no release recorded yet: send it a package on its own first"
+            continue
+        base = resolve_commit(repo, release["end"])
+        if not base:
+            row["skip"] = f"its last release {release['end'][:8]} is not in this repository"
+        elif base == end:
+            row["skip"] = f"already has {end[:8]} ({release['status']})"
+        elif not is_ancestor(repo, base, end):
+            row["skip"] = f"its last release {base[:8]} is not an ancestor of {end[:8]}"
+        else:
+            row["start"] = commit_after(repo, base, end)
+            if not row["start"]:
+                row["skip"] = f"no commit found between {base[:8]} and {end[:8]}"
+                continue
+            write_update, build_exe = package_outputs(settings.small_package, settings.create_exe, client_runtime(client))
+            row["kind"] = "update file" if write_update else "EXE" if build_exe else "ZIP"
+    return rows
+
+
 def safe_file_name(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-.") or "Application"
 
@@ -1200,6 +1302,7 @@ class UpdatePackageApp(ctk.CTk):
         actions.grid(row=1, column=0, sticky="ew", padx=20, pady=(8, 16))
         self.generate_button = ctk.CTkButton(actions, text="Generate release", command=self.generate, height=44, corner_radius=10, fg_color=ACCENT, hover_color=ACCENT_HOVER, font=font(13, "bold"))
         self.generate_button.pack(side="left")
+        secondary_button(actions, "Send to all clients", self.generate_all, width=150, height=44).pack(side="left", padx=(10, 0))
         secondary_button(actions, "Refresh commits", self.refresh_commits, width=130, height=44).pack(side="left", padx=10)
         secondary_button(actions, "Open output folder", self.open_output, width=150, height=44).pack(side="left")
 
@@ -1540,6 +1643,9 @@ class UpdatePackageApp(ctk.CTk):
             if release.get("status_at") and release["status"] != "generated":
                 status += f" {release['status_at'][:16].replace('T', ' ')}"
             details = f"{status}   ·   {release.get('files', 0)} file(s)   ·   {release.get('migrations', 0)} migration(s)"
+            artifacts = release.get("artifacts") or []
+            if artifacts and not any(Path(item).exists() for item in artifacts):
+                details += "   ·   files missing (Rebuild makes them again)"
             ctk.CTkLabel(card, text=details, font=font(10), text_color=colors[release["status"]], anchor="w").grid(row=1, column=0, sticky="w", padx=10)
             if release.get("notes"):
                 ctk.CTkLabel(card, text=release["notes"], font=font(10), text_color=TEXT, anchor="w", justify="left", wraplength=360).grid(row=2, column=0, sticky="w", padx=10)
@@ -1551,6 +1657,8 @@ class UpdatePackageApp(ctk.CTk):
                 ("Installed", lambda i=index: self._mark_release(i, "installed"), GOOD),
                 ("Failed", lambda i=index: self._mark_release(i, "failed"), BAD),
                 ("Notes…", lambda i=index: self._edit_release_notes(i), ACCENT),
+                ("Rebuild", lambda i=index: self._rebuild_release(i), ACCENT),
+                ("Folder", lambda i=index: self._open_release_folder(i), TEXT),
                 ("Delete", lambda i=index: self._delete_release(i), BAD),
             ):
                 ctk.CTkButton(buttons, text=text, command=command, width=40, height=24, corner_radius=7, fg_color="#F4F4F5", hover_color="#E4E4E7", text_color=color, font=font(10, "bold")).pack(side="left", padx=(0, 4))
@@ -1623,8 +1731,8 @@ class UpdatePackageApp(ctk.CTk):
         if failed:
             messagebox.showwarning("Some files were not deleted", "\n".join(failed))
 
-    def _record_release(self, release: dict) -> None:
-        client = self._client()
+    def _record_release(self, release: dict, client_name: str = "") -> None:
+        client = find_client(self.settings, client_name) if client_name else self._client()
         if client is None:
             client = add_client(self.settings, "Default", self.destination_var.get().strip())
             self.settings.client = client["name"]
@@ -1861,107 +1969,178 @@ class UpdatePackageApp(ctk.CTk):
             return
         try:
             client = self._client()
-            profile = build_profile(self.settings, self.repo.name, client)
             version = validate_version(self.version_var.get())
+            options = self._options_for(client, version, self.settings.output_dir)
         except (KeyError, ValueError) as error:
             messagebox.showwarning("Check the settings", str(error))
             return
+        self._start_busy("Generation started")
+        threading.Thread(target=self._generate, args=(self.repo, start, end, options, (client or {}).get("name", "")), daemon=True).start()
+
+    def _options_for(self, client: dict | None, version: str, output_dir: str) -> tuple:
+        """Everything ``build_release`` needs for ``client``, taken now in the main thread."""
+        settings = self.settings
+        profile = build_profile(settings, self.repo.name, client)
+        offline = bool(profile.get("offline"))
+        return (settings.exclude_build and not offline, settings.complete_app, settings.extract, settings.create_exe, output_dir,
+                profile, version, offline, settings.small_package, client_runtime(client), (client or {}).get("name", "the client"))
+
+    def _start_busy(self, message: str) -> None:
         self.save_preferences()
         self._busy = True
         self.status_var.set("Generating...")
         self.generate_button.configure(state="disabled", text="Generating...")
         self.tabs.set("Log")
         self._reset_log()
-        self._append_log("Generation started")
-        settings = self.settings
-        offline = bool(profile.get("offline"))
-        exclude_build = settings.exclude_build and not offline
-        options = (exclude_build, settings.complete_app, settings.extract, settings.create_exe, settings.output_dir, profile, version, offline,
-                   settings.small_package, client_runtime(client), (client or {}).get("name", "the client"))
-        threading.Thread(target=self._generate, args=(self.repo, start, end, options), daemon=True).start()
+        self._append_log(message)
 
-    def _generate(self, repo: Path, start: str, end: str, options: tuple) -> None:
+    def _end_busy(self, status: str) -> None:
+        self._busy = False
+        self.status_var.set(status)
+        self.generate_button.configure(state="normal", text="Generate release")
+
+    # ----- send to all clients and rebuild ------------------------------------------------
+
+    def generate_all(self) -> None:
+        """Build the selected To for every client, each from right after its own last release."""
+        if self._busy or not self.repo:
+            return
+        end = self._selected(self.end_var)
+        if not end:
+            messagebox.showwarning("Select a commit", "Choose the To commit to send.")
+            return
+        self._collect_settings()
+        if not self.settings.output_dir:
+            messagebox.showwarning("Choose an output folder", "Choose where the packages should be written.")
+            return
         try:
-            exclude_build, complete_app, extract, create_exe, output_dir, profile, version, offline, small, has_runtime, client_name = options
-            self._append_log(f"Analyzing commits {start[:8]} → {end[:8]}")
-            vendor = None
-            with tempfile.TemporaryDirectory(prefix="update-vendor-") as staging:
-                if offline and not complete_app:
-                    changed, removed, touched = composer_changes(repo, start, end)
-                    if touched:
-                        self._append_log(f"Offline client: composer files changed ({len(changed)} package(s) changed, {len(removed)} removed)")
-                        vendor = build_vendor_delta(repo, end, changed, removed, Path(staging), self._append_log)
-                        self._append_log(f"Vendor for the offline client: {len(vendor['files'])} file(s) in {len(vendor['replace'])} folder(s)")
-                self._append_log("Creating and verifying package archive")
-                zip_path, folder_path, deleted_path, count = create_package(repo, Path(output_dir), start, end, exclude_build, extract, complete_app, vendor)
-            self._append_log(f"Verified package archive ({count} files)")
-            with zipfile.ZipFile(zip_path) as archive:
-                archived = [name for name in archive.namelist() if not name.endswith("/")]
-            replace_directories = replacement_directories_for(archived, complete_app, vendor)
-            included, _ = changed_paths(repo, start, end)
-            _, dependencies, warnings = deployment_analysis(included, exclude_build)
-            if vendor:
-                warnings = [warning for warning in warnings if not warning.startswith("composer.lock changed")]
-                warnings.append(f"Offline: {len(vendor['packages'])} changed vendor package(s) are shipped; Composer is not needed on the client")
-            migrations = added_migrations(repo, start, end)
-            changes = change_details(repo, start, end)
-            self._append_log(f"Detected {len(migrations)} new migrations and {len(dependencies)} dependency manifests")
-            lines = [f"ZIP: {zip_path}", f"Files: {count}"]
-            artifacts = [str(path) for path in (zip_path, folder_path, deleted_path) if path]
-            if folder_path:
-                lines.append(f"Folder: {folder_path}")
-            if deleted_path:
-                lines.append(f"Delete manifest: {deleted_path}")
-            write_update, build_exe = package_outputs(small, create_exe, has_runtime)
-            output = str(zip_path)
-            if write_update:
-                manifest = package_manifest(zip_path, deleted_path, start, end, profile, version, changes, migrations,
-                                            dependencies, warnings, replace_directories, vendor)
-                package_file = write_package_file(Path(output_dir), zip_path, manifest)
-                artifacts.append(str(package_file))
-                output = str(package_file)
-                self._append_log(f"Update file created ({package_file.stat().st_size / 1e6:.1f} MB)")
-                lines.append(f"Update file: {package_file} ({package_file.stat().st_size / 1e6:.1f} MB)")
-                lines.append(f"{client_name} has updater v{RUNTIME_VERSION}: send only this file; double-clicking it installs the update.")
-            elif build_exe and small:
-                self._append_log(f"{client_name} has no updater v{RUNTIME_VERSION} yet: one self-contained EXE this time")
-                lines.append(f"First update for {client_name} with updater v{RUNTIME_VERSION}: send this one EXE. It also installs the updater, "
-                             "so once you mark it Installed, the next updates are small .usupdate files.")
-            if build_exe:
-                exe = build_updater_exe(
-                    Path(output_dir), zip_path, deleted_path, start, end,
-                    profile, version, changes, migrations, dependencies, warnings,
-                    self._append_log, replace_directories, vendor,
-                )
-                self._append_log("Updater EXE created")
-                lines.append(f"Auto-updater: {exe}")
-                artifacts.append(str(exe))
-                output = output if write_update else str(exe)
-            if migrations:
-                lines.append(f"Migrations: {len(migrations)}")
-            lines.extend(f"Warning: {warning}" for warning in warnings)
-            release = release_entry(start, end, version, count, len(migrations), output)
-            release["artifacts"] = artifacts
-            release["kind"] = "update" if write_update else "exe" if build_exe else "zip"
-            release["runtime"] = RUNTIME_VERSION if write_update or build_exe else 0
-            self.after(0, self._show_success, "\n".join(lines), repo, start, end, release)
+            version = validate_version(self.version_var.get())
+        except ValueError as error:
+            messagebox.showwarning("Check the settings", str(error))
+            return
+        jobs, planned, skipped = [], [], []
+        for row in plan_batch(self.settings, self.repo, end):
+            if row["skip"]:
+                skipped.append(f"Skip {row['client']}: {row['skip']}")
+                continue
+            client = find_client(self.settings, row["client"])
+            try:
+                options = self._options_for(client, version, str(Path(self.settings.output_dir) / safe_file_name(row["client"])))
+            except (KeyError, ValueError) as error:
+                skipped.append(f"Skip {row['client']}: {error}")
+                continue
+            jobs.append((row["client"], row["start"], options))
+            planned.append(f"{row['client']}: {row['start'][:8]} → {end[:8]} as {row['kind']}")
+        if not jobs:
+            messagebox.showinfo("Nothing to send", "\n".join(skipped) or "This project has no clients.")
+            return
+        question = (f"Build {len(jobs)} package(s) of {end[:8]} (version {version}):\n\n" + "\n".join(planned + skipped)
+                    + "\n\nEach client's files go to its own folder inside the output folder.")
+        if not messagebox.askyesno("Send to all clients", question):
+            return
+        self._start_busy(f"Send to all clients: {len(jobs)} package(s)")
+        for line in planned + skipped:
+            self._append_log(line)
+        threading.Thread(target=self._generate_all, args=(self.repo, end, jobs), daemon=True).start()
+
+    def _generate_all(self, repo: Path, end: str, jobs: list) -> None:
+        results = []
+        for name, start, options in jobs:
+            self._append_log(f"===== {name} =====")
+            try:
+                lines, release = build_release(repo, start, end, options, self._append_log)
+                results.append((name, "\n".join(lines), release, ""))
+            except Exception as error:  # one client's failure must not stop the others
+                self._append_log(f"FAILED for {name}: {error}")
+                results.append((name, "", None, str(error)))
+        self.after(0, self._show_batch_done, repo, results)
+
+    def _show_batch_done(self, repo: Path, results: list) -> None:
+        if self.repo == repo:
+            for name, _, release, _ in results:
+                if release:
+                    self._record_release(release, name)
+            self.save_preferences()
+        for name, text, release, error in results:
+            self._append_log_line("")
+            self._append_log_line(f"{name}: FAILED: {error}" if error else f"{name}:")
+            if text:
+                self._append_log_line(text)
+        done = sum(1 for result in results if result[2])
+        self._end_busy(f"{done} of {len(results)} package(s) created")
+        self._schedule_summary()
+        summary = "\n".join(f"{name}: failed: {error}" if error else f"{name}: {Path(release['output']).name}"
+                             for name, _, release, error in results)
+        show = messagebox.showinfo if done == len(results) else messagebox.showwarning
+        show("Send to all clients", summary + "\n\nEach package is recorded in its client's History tab.")
+
+    def _rebuild_release(self, index: int) -> None:
+        """Build a recorded release again, same commits and version, with the current settings."""
+        if self._busy or not self.repo:
+            return
+        self._collect_settings()
+        client = self._client()
+        release = client["history"][index]
+        start, end = resolve_commit(self.repo, release["start"]), resolve_commit(self.repo, release["end"])
+        if not start or not end:
+            messagebox.showwarning("Cannot rebuild", "This release's commits are no longer in the repository.")
+            return
+        if not self.settings.output_dir:
+            messagebox.showwarning("Choose an output folder", "Choose where the package should be written.")
+            return
+        try:
+            version = validate_version(release.get("version") or self.version_var.get())
+            options = self._options_for(client, version, self.settings.output_dir)
+        except (KeyError, ValueError) as error:
+            messagebox.showwarning("Check the settings", str(error))
+            return
+        if not messagebox.askyesno("Rebuild release", f"Rebuild {start[:8]} → {end[:8]} (version {version}) for {client['name']} "
+                                   "with the current settings and Update Studio version?\n\n"
+                                   "This record is updated and set back to Generated. The old files are kept."):
+            return
+        self._start_busy(f"Rebuilding {start[:8]} → {end[:8]} for {client['name']}")
+        key = (release.get("created_at", ""), release["start"], release["end"])
+        threading.Thread(target=self._generate, args=(self.repo, start, end, options, client["name"], key), daemon=True).start()
+
+    def _open_release_folder(self, index: int) -> None:
+        release = self._client()["history"][index]
+        paths = [Path(item) for item in [release.get("output", "")] + list(release.get("artifacts", [])) if item]
+        folder = next((item.parent for item in paths if item.parent.is_dir()), None)
+        if folder:
+            os.startfile(folder)  # type: ignore[attr-defined]
+        else:
+            messagebox.showinfo("Folder not found", "The package folder no longer exists. Use Rebuild to make the package again.")
+
+    def _generate(self, repo: Path, start: str, end: str, options: tuple, client_name: str, rebuild: tuple | None = None) -> None:
+        try:
+            lines, release = build_release(repo, start, end, options, self._append_log)
+            self.after(0, self._show_success, "\n".join(lines), repo, start, end, release, client_name, rebuild)
         except Exception as error:
             self.after(0, self._show_error, str(error))
 
-    def _show_success(self, result: str, repo: Path, start: str, end: str, release: dict) -> None:
+    def _show_success(self, result: str, repo: Path, start: str, end: str, release: dict,
+                      client_name: str = "", rebuild: tuple | None = None) -> None:
         if self.repo == repo:
-            self.settings.last_start_commit = start
-            self.settings.last_end_commit = end
-            self._record_release(release)
+            client = find_client(self.settings, client_name) if client_name else self._client()
+            target = next((item for item in (client or {}).get("history", [])
+                           if rebuild and (item.get("created_at", ""), item["start"], item["end"]) == rebuild), None)
+            if target is not None:
+                for key in ("version", "files", "migrations", "output", "artifacts", "kind", "runtime"):
+                    target[key] = release[key]
+                set_release_status(target, "generated")
+                target["notes"] = (target.get("notes", "") + f"\nRebuilt {datetime.now():%Y-%m-%d %H:%M}").strip()
+                self._show_history()
+            else:
+                self.settings.last_start_commit = start
+                self.settings.last_end_commit = end
+                self._record_release(release, client_name)
             self.save_preferences()
         self._append_log_line("Generation completed")
         self._append_log_line("")
         self._append_log_line(result)
-        self._busy = False
-        self.status_var.set("Package created and verified")
-        self.generate_button.configure(state="normal", text="Generate release")
+        self._end_busy("Package created and verified")
         self._schedule_summary()
-        client = self.settings.client or "the client"
+        client = client_name or self.settings.client or "the client"
         messagebox.showinfo("Done", f"Update package created successfully.\n\nIt is recorded in the History tab for {client}. Mark it Installed or Failed there once you hear back.")
 
     def _reset_log(self) -> None:
@@ -1979,10 +2158,8 @@ class UpdatePackageApp(ctk.CTk):
         self.result.configure(state="disabled")
 
     def _show_error(self, error: str) -> None:
-        self._busy = False
         self._append_log_line(f"FAILED: {error}")
-        self.status_var.set("Failed")
-        self.generate_button.configure(state="normal", text="Generate release")
+        self._end_busy("Failed")
         messagebox.showerror("Package generation failed", error)
 
 

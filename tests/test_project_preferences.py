@@ -45,6 +45,39 @@ def make_repo(root: Path) -> tuple[Path, list[str]]:
     return repo, shas
 
 
+class SendToAllTest(unittest.TestCase):
+    def test_each_client_starts_after_its_own_release_or_is_skipped(self):
+        from update_package_gui import plan_batch
+        with tempfile.TemporaryDirectory() as temp:
+            repo, shas = make_repo(Path(temp))
+            end = shas[-1]
+            settings = ProjectSettings()
+
+            def client(name, release_end=None, status="installed", kind="", runtime=0):
+                entry = add_client(settings, name)
+                if release_end:
+                    release = release_entry("x", release_end)
+                    release.update(kind=kind, runtime=runtime)
+                    set_release_status(release, status)
+                    entry["history"].append(release)
+
+            client("Behind", shas[0])
+            client("Has updater", shas[0], kind="update", runtime=99)
+            client("Up to date", end, status="generated")
+            client("New")
+            client("Unknown base", "f" * 40)
+            client("Only failed", shas[0], status="failed")
+            rows = {row["client"]: row for row in plan_batch(settings, repo, end)}
+            self.assertEqual((rows["Behind"]["start"], rows["Behind"]["kind"], rows["Behind"]["skip"]), (shas[1], "EXE", ""))
+            self.assertEqual((rows["Has updater"]["start"], rows["Has updater"]["kind"]), (shas[1], "update file"))
+            self.assertIn("already has", rows["Up to date"]["skip"])
+            self.assertIn("no release recorded", rows["New"]["skip"])
+            self.assertIn("not in this repository", rows["Unknown base"]["skip"])
+            # A failed package is never the base: that client has no usable release yet.
+            self.assertIn("no release recorded", rows["Only failed"]["skip"])
+            self.assertFalse(any(row["start"] for row in rows.values() if row["skip"]))
+
+
 class ProjectPreferencesTest(unittest.TestCase):
     def test_settings_persist_across_store_instances_per_project(self):
         with tempfile.TemporaryDirectory() as temp:

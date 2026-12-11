@@ -107,6 +107,32 @@ The client's last release is its newest *Installed* package, or, when none is
 marked, its newest package not marked *Failed*. The next package for that client
 starts right after it, so a failed or never-installed package is not skipped.
 
+Each History card also has **Rebuild** and **Folder**:
+
+- **Rebuild** builds the same commits and version again, with the client's
+  current settings and this Update Studio version, for example after an Update
+  Studio fix or when the package files were deleted (the card then says *files
+  missing*). The record is updated in place and set back to *Generated*, with a
+  "Rebuilt" note; the old files are kept.
+- **Folder** opens the folder that holds the package.
+
+### Send to all clients
+
+**Send to all clients** builds the selected **To** for every client of the
+project, each starting right after that client's own last release and using its
+own settings (offline, language, install folder, EXE or small update file). Each
+client's files go to its own folder inside the output folder, and each package is
+recorded in that client's History. Before anything is built, a confirmation lists
+what each client will get. Clients are skipped, with the reason, when they:
+
+- are already at that commit;
+- have no usable release recorded yet (none, or only failed ones): send them a
+  package on their own first, so their starting point is known;
+- have a last release that is not in the repository or not on the way to **To**.
+
+If one client's package fails, the others are still built; the summary says
+which failed.
+
 Clients and their history are stored with the project's preferences (below).
 Projects saved by earlier versions become a client named *Default* with their
 install folder and last generated package.
