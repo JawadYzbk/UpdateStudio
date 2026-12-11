@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from update_package_gui import package_manifest, write_package_file
+from update_package_gui import package_manifest, package_outputs, write_package_file
 from update_package_gui import DEPLOYMENT_PRESETS, changed_paths, create_package, deployment_analysis, detect_version, find_repo, validate_destination, validate_env_variable, validate_version
 import updater_runtime
 from updater_runtime import (
@@ -21,6 +21,7 @@ from updater_runtime import (
     deploy_update,
     installer_text,
     latest_database_backup,
+    install_updater_copy,
     load_package_file,
     locate_package,
     migrations_started,
@@ -511,6 +512,38 @@ class SmallPackageFileTest(unittest.TestCase):
             (root / "junk.usupdate").write_text("nope", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "not a valid update file"):
                 load_package_file(root / "junk.usupdate", root / "w3")
+
+    def test_always_one_file_to_send(self):
+        current = updater_runtime.RUNTIME_VERSION
+        self.assertEqual(package_outputs(True, False, 0), (False, True))  # first time: one EXE
+        self.assertEqual(package_outputs(True, False, current - 1), (False, True))  # old updater: EXE
+        self.assertEqual(package_outputs(True, False, current), (True, False))  # has the updater: small file
+        self.assertEqual(package_outputs(False, True, current), (False, True))
+        self.assertEqual(package_outputs(False, False, current), (False, False))  # files only
+
+    def test_first_exe_installs_itself_as_the_updater_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            first = root / "Downloads" / "App-Updater-1.exe"
+            first.parent.mkdir()
+            first.write_bytes(b"first updater")
+            old = os.environ.get("LOCALAPPDATA")
+            os.environ["LOCALAPPDATA"] = str(root / "local")
+            try:
+                installed = install_updater_copy(first)
+                self.assertEqual(installed, root / "local" / "UpdateStudio" / "Updater" / "UpdateStudio-Updater.exe")
+                self.assertEqual(installed.read_bytes(), b"first updater")
+                second = root / "Downloads" / "App-Updater-2.exe"
+                second.write_bytes(b"second, same version")
+                self.assertEqual(install_updater_copy(second).read_bytes(), b"first updater")  # same version: kept
+                self.assertEqual(install_updater_copy(installed), installed)  # running the copy itself
+                (installed.parent / "runtime_version.txt").write_text("1", encoding="utf-8")
+                self.assertEqual(install_updater_copy(second).read_bytes(), b"second, same version")  # older copy replaced
+            finally:
+                if old is None:
+                    os.environ.pop("LOCALAPPDATA", None)
+                else:
+                    os.environ["LOCALAPPDATA"] = old
 
     def test_updater_finds_the_update_to_open(self):
         with tempfile.TemporaryDirectory() as temp:

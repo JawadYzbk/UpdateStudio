@@ -194,7 +194,7 @@ def check_runtime(manifest: dict) -> None:
     if needed > RUNTIME_VERSION:
         raise ValueError(
             f"This update needs a newer updater (version {needed}; this one is version {RUNTIME_VERSION}).\n"
-            "Ask for the new UpdateStudio-Updater.exe and open the update with it.\n\n"
+            "Ask for this update as an EXE; it also updates the updater on this computer.\n\n"
             f"يحتاج هذا التحديث إلى نسخة أحدث من برنامج التحديث (الإصدار {needed})."
         )
 
@@ -230,6 +230,35 @@ def locate_package(argv: list[str], folder: Path) -> Path | str | None:
         return "embedded"
     candidates = sorted(folder.glob(f"*{PACKAGE_EXTENSION}"), key=lambda path: path.stat().st_mtime, reverse=True) if folder.is_dir() else []
     return candidates[0] if candidates else None
+
+
+def updater_home() -> Path:
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "UpdateStudio" / "Updater"
+
+
+def install_updater_copy(executable: Path) -> Path:
+    """Keep a copy of this updater in a fixed per-user folder and return its path.
+
+    The first update a client gets is one self-contained EXE. Saving itself here lets later
+    updates be small ``.usupdate`` files: they open with this copy, wherever the EXE was run from.
+    A copy is replaced only by a newer updater version.
+    """
+    folder = updater_home()
+    target = folder / "UpdateStudio-Updater.exe"
+    marker = folder / "runtime_version.txt"
+    try:
+        current = int(marker.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        current = 0
+    if target.is_file() and target.resolve() == executable.resolve():
+        return target
+    if current < RUNTIME_VERSION or not target.is_file():
+        folder.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix(".tmp")
+        shutil.copy2(executable, temporary)
+        os.replace(temporary, target)
+        marker.write_text(str(RUNTIME_VERSION), encoding="utf-8")
+    return target
 
 
 def register_file_association(executable: Path) -> None:
@@ -1258,6 +1287,11 @@ class UpdaterApp(ctk.CTk):
 def main(argv: list[str]) -> None:
     executable = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
     found = locate_package(argv, executable.parent)
+    if getattr(sys, "frozen", False):
+        try:
+            register_file_association(install_updater_copy(executable))
+        except OSError:
+            pass
     if found == "embedded":
         manifest = load_manifest()
         try:
@@ -1267,11 +1301,6 @@ def main(argv: list[str]) -> None:
             return
         UpdaterApp(manifest).mainloop()
         return
-    if getattr(sys, "frozen", False):
-        try:
-            register_file_association(executable)
-        except OSError:
-            pass
     if found is None:
         chooser = tk.Tk()
         chooser.withdraw()

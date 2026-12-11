@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import hashlib
 import json
 import posixpath
 import re
@@ -18,7 +17,6 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
-from project_preferences import config_dir
 from updater_runtime import PACKAGE_EXTENSION, PACKAGE_FORMAT, RUNTIME_VERSION, file_sha256, load_package_file
 from project_preferences import (
     PROTECTED_DEFAULTS, PROTECTED_MODES, PreferencesStore, ProjectSettings,
@@ -676,30 +674,14 @@ def _run_pyinstaller(python: str, name: str, distpath: Path, workdir: Path, data
         raise subprocess.CalledProcessError(process.returncode, process.args)
 
 
-def generic_updater(progress=None) -> Path:
-    """The reusable updater EXE (no payload) that opens ``.usupdate`` files; built once and cached.
+def package_outputs(small: bool, create_exe: bool, client_runtime: int) -> tuple[bool, bool]:
+    """(write a .usupdate file, build a self-contained EXE): always one file to send.
 
-    The cache key is a hash of the updater source and fonts, so a changed updater is rebuilt.
+    A client that has the current updater (from a package marked installed) gets the small file.
+    One that does not gets a self-contained EXE, which also installs the updater on its machine.
     """
-    progress = progress or (lambda _message: None)
-    source, fonts = _updater_sources()
-    if not all(path.is_file() for path in fonts):
-        raise FileNotFoundError("Arabic font asset is missing. Rebuild Update Studio with assets/fonts included.")
-    digest = hashlib.sha256()
-    for path in (source, *fonts):
-        digest.update(path.read_bytes())
-    cache = config_dir() / "runtime"
-    exe = cache / f"UpdateStudio-Updater-v{RUNTIME_VERSION}-{digest.hexdigest()[:10]}.exe"
-    if exe.is_file():
-        progress(f"Using the cached reusable updater {exe.name}")
-        return exe
-    cache.mkdir(parents=True, exist_ok=True)
-    progress("Building the reusable updater EXE (once per Update Studio version)")
-    with tempfile.TemporaryDirectory(prefix="update-runtime-") as temp:
-        _run_pyinstaller(_pyinstaller(), exe.stem, cache, Path(temp), fonts, source, progress)
-    if not exe.is_file():
-        raise RuntimeError("PyInstaller finished without creating the reusable updater EXE.")
-    return exe
+    write_update = small and client_runtime >= RUNTIME_VERSION
+    return write_update, create_exe or (small and not write_update)
 
 
 def safe_file_name(value: str) -> str:
@@ -1202,8 +1184,8 @@ class UpdatePackageApp(ctk.CTk):
         switches = ctk.CTkFrame(output, fg_color="#FAFAFA", corner_radius=12)
         switches.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         switches.grid_columnconfigure((0, 1), weight=1)
-        self._switch(switches, 0, 0, "Small update file", "A few MB, opened by UpdateStudio-Updater.exe", self.small_package_var)
-        self._switch(switches, 2, 0, "Self-contained EXE", "About 30 MB: the updater with this update inside", self.create_exe_var)
+        self._switch(switches, 0, 0, "Small update file", "A few MB once the client has the updater (else one EXE)", self.small_package_var)
+        self._switch(switches, 2, 0, "Always build the EXE", "About 30 MB: the updater with this update inside", self.create_exe_var)
         self._switch(switches, 0, 1, "Extracted folder", "Paste-ready copy of the files", self.extract_var)
         self._switch(switches, 1, 0, "Include public/build", "Ship the current frontend build", self.include_build_var)
         self._switch(switches, 1, 1, "Complete app", "Every file plus vendor and node_modules", self.complete_app_var)
@@ -1930,8 +1912,9 @@ class UpdatePackageApp(ctk.CTk):
                 lines.append(f"Folder: {folder_path}")
             if deleted_path:
                 lines.append(f"Delete manifest: {deleted_path}")
+            write_update, build_exe = package_outputs(small, create_exe, has_runtime)
             output = str(zip_path)
-            if small:
+            if write_update:
                 manifest = package_manifest(zip_path, deleted_path, start, end, profile, version, changes, migrations,
                                             dependencies, warnings, replace_directories, vendor)
                 package_file = write_package_file(Path(output_dir), zip_path, manifest)
@@ -1939,14 +1922,12 @@ class UpdatePackageApp(ctk.CTk):
                 output = str(package_file)
                 self._append_log(f"Update file created ({package_file.stat().st_size / 1e6:.1f} MB)")
                 lines.append(f"Update file: {package_file} ({package_file.stat().st_size / 1e6:.1f} MB)")
-                updater = Path(output_dir) / "UpdateStudio-Updater.exe"
-                shutil.copy2(generic_updater(self._append_log), updater)
-                if has_runtime >= RUNTIME_VERSION:
-                    lines.append(f"{client_name} already has updater v{RUNTIME_VERSION}: send only the update file.")
-                else:
-                    lines.append(f"Send {updater.name} too (once): {client_name} has no updater v{RUNTIME_VERSION} yet. "
-                                 "After that, double-clicking an update file opens it.")
-            if create_exe:
+                lines.append(f"{client_name} has updater v{RUNTIME_VERSION}: send only this file; double-clicking it installs the update.")
+            elif build_exe and small:
+                self._append_log(f"{client_name} has no updater v{RUNTIME_VERSION} yet: one self-contained EXE this time")
+                lines.append(f"First update for {client_name} with updater v{RUNTIME_VERSION}: send this one EXE. It also installs the updater, "
+                             "so once you mark it Installed, the next updates are small .usupdate files.")
+            if build_exe:
                 exe = build_updater_exe(
                     Path(output_dir), zip_path, deleted_path, start, end,
                     profile, version, changes, migrations, dependencies, warnings,
@@ -1955,14 +1936,14 @@ class UpdatePackageApp(ctk.CTk):
                 self._append_log("Updater EXE created")
                 lines.append(f"Auto-updater: {exe}")
                 artifacts.append(str(exe))
-                output = output if small else str(exe)
+                output = output if write_update else str(exe)
             if migrations:
                 lines.append(f"Migrations: {len(migrations)}")
             lines.extend(f"Warning: {warning}" for warning in warnings)
             release = release_entry(start, end, version, count, len(migrations), output)
             release["artifacts"] = artifacts
-            release["kind"] = "update" if small else "exe" if create_exe else "zip"
-            release["runtime"] = RUNTIME_VERSION if small or create_exe else 0
+            release["kind"] = "update" if write_update else "exe" if build_exe else "zip"
+            release["runtime"] = RUNTIME_VERSION if write_update or build_exe else 0
             self.after(0, self._show_success, "\n".join(lines), repo, start, end, release)
         except Exception as error:
             self.after(0, self._show_error, str(error))

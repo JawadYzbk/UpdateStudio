@@ -71,9 +71,9 @@ You can also double-click `launch.bat`.
    new migrations and warnings. The version is read from the repository (see
    below).
 4. **Output:** choose the folder and the switches:
-   - **Small update file:** a `.usupdate` file about the size of the changes,
-     opened by the reusable updater (see *Small update files*).
-   - **Self-contained EXE:** the updater with this update inside (about 30 MB).
+   - **Small update file:** one small `.usupdate` file once the client has the
+     updater, otherwise one self-contained EXE (see *Small update files*).
+   - **Always build the EXE:** the updater with this update inside (about 30 MB).
    - **Extracted folder:** a paste-ready copy of the files.
    - **Include public/build:** ship the current frontend build, even if ignored.
    - **Complete app:** every committed file plus the current root `vendor` and
@@ -132,21 +132,24 @@ instead of running Composer on the client:
 
 ### Small update files
 
-A self-contained EXE carries Python and the interface (about 30 MB) for every
-update. With **Small update file**, Studio writes `<package>.usupdate` instead,
-about the size of the changed files, and copies the reusable updater
-`UpdateStudio-Updater.exe` next to it. Send the updater to a client once; after
-its first run, double-clicking a `.usupdate` file opens it (a per-user file
-association, no administrator rights). The updater also opens a file dropped on
-it or chosen with **Open with**, or picks the newest `.usupdate` in its own folder.
+A self-contained EXE carries Python and the interface (about 30 MB) with every
+update. With **Small update file**, each client still gets exactly one file:
 
-Each file records the updater version it needs and a SHA-256 of its payload; an
-older updater refuses it and asks for the new one, and a damaged file is
-refused. The client's History records which updater version each package needed,
-so the result tells you whether that client already has the current updater. The
-reusable updater is built once per Update Studio version and cached in
-`%APPDATA%\UpdateStudio\runtime`. Projects saved before this feature switch to
-small files (the self-contained EXE switch is turned off; turn it back on if needed).
+- A client that does not have the current updater yet (no package marked
+  *Installed* that used it) gets one self-contained EXE. When it runs, it also
+  saves itself as the client's updater in `%LOCALAPPDATA%\UpdateStudio\Updater`
+  and opens `.usupdate` files with it (a per-user file association, no
+  administrator rights).
+- Once that package is marked **Installed** in the History tab, the next
+  packages for that client are small `<package>.usupdate` files, about the size
+  of the changed files. The client double-clicks the file to install it. The
+  updater also opens a file dropped on it, or the newest `.usupdate` in its folder.
+
+Each file records the updater version it needs and a SHA-256 of its payload. An
+older updater refuses it and asks for a new one, and a damaged file is refused.
+When the updater itself changes version, the next package is again one EXE that
+updates the client's saved updater. **Always build the EXE** forces the
+self-contained EXE. Projects saved before this feature switch to small files.
 
 ### Version
 
