@@ -192,7 +192,7 @@ def load_manifest() -> dict:
 
 # Bumped whenever the updater gains behaviour a package relies on. A package states the version it
 # needs; an older updater refuses it instead of installing it the old way.
-RUNTIME_VERSION = 2
+RUNTIME_VERSION = 3  # 3: version check and interrupted-update recovery
 PACKAGE_EXTENSION = ".usupdate"
 PACKAGE_FORMAT = 1
 

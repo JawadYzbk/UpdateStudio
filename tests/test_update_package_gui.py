@@ -492,7 +492,7 @@ class SmallPackageFileTest(unittest.TestCase):
             (installation / "app.txt").write_text("before", encoding="utf-8")
             deploy_update(installation, payload, loaded)
             self.assertEqual((installation / "app.txt").read_text(encoding="utf-8"), "after")
-            self.assertIn('"runtime_version": 2', (installation / ".update_studio" / "deployment.json").read_text(encoding="utf-8"))
+            self.assertIn(f'"runtime_version": {updater_runtime.RUNTIME_VERSION}', (installation / ".update_studio" / "deployment.json").read_text(encoding="utf-8"))
 
     def test_damaged_or_too_new_update_files_are_refused(self):
         with tempfile.TemporaryDirectory() as temp:
