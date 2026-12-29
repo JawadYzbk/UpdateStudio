@@ -192,7 +192,7 @@ def load_manifest() -> dict:
 
 # Bumped whenever the updater gains behaviour a package relies on. A package states the version it
 # needs; an older updater refuses it instead of installing it the old way.
-RUNTIME_VERSION = 3  # 3: version check and interrupted-update recovery
+RUNTIME_VERSION = 4  # 3: version check and interrupted-update recovery; 4: install folder from the registry
 PACKAGE_EXTENSION = ".usupdate"
 PACKAGE_FORMAT = 1
 
@@ -290,6 +290,69 @@ def register_file_association(executable: Path) -> None:
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\UpdateStudio.Update\shell\open\command") as key:
         winreg.SetValue(key, "", winreg.REG_SZ, command)
     ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)
+
+
+# An application's own installer can record where it is installed, so the updater opens with that
+# folder filled in: HKLM (or HKCU) \SOFTWARE\UpdateStudio\Applications\<application name>, value InstallPath.
+REGISTRY_APPLICATIONS = r"SOFTWARE\UpdateStudio\Applications"
+
+
+def _registry_hives() -> list[tuple[str, int]]:
+    import winreg
+    return [("HKLM", winreg.HKEY_LOCAL_MACHINE), ("HKCU", winreg.HKEY_CURRENT_USER)]
+
+
+def read_registry_value(hive: int, key_path: str, name: str) -> str | None:
+    """A string value from the 64-bit registry view, or None when the key or value is missing."""
+    import winreg
+    try:
+        with winreg.OpenKey(hive, key_path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            value, kind = winreg.QueryValueEx(key, name)
+    except OSError:
+        return None
+    if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) or not isinstance(value, str):
+        return None
+    return os.path.expandvars(value) if kind == winreg.REG_EXPAND_SZ else value
+
+
+def registered_installation(application: str) -> Path | None:
+    """The install folder the application's installer recorded, when it exists on this computer."""
+    if os.name != "nt" or not application or any(char in application for char in "\\/"):
+        return None
+    for _, hive in _registry_hives():
+        value = read_registry_value(hive, rf"{REGISTRY_APPLICATIONS}\{application}", "InstallPath")
+        if value and Path(value).is_dir():
+            return Path(value)
+    return None
+
+
+def record_registered_installation(installation: Path, manifest: dict) -> None:
+    """After a successful update, write its version where the installer recorded the folder.
+
+    Best effort: only the key whose InstallPath is this folder is changed, and a key this user may not
+    write is left as it is.
+    """
+    application = profile_for(manifest).get("application", "")
+    if os.name != "nt" or not application or any(char in application for char in "\\/"):
+        return
+    import winreg
+    key_path = rf"{REGISTRY_APPLICATIONS}\{application}"
+    for _, hive in _registry_hives():
+        recorded = read_registry_value(hive, key_path, "InstallPath")
+        if not recorded or os.path.normcase(os.path.abspath(recorded)) != os.path.normcase(os.path.abspath(installation)):
+            continue
+        try:
+            with winreg.OpenKey(hive, key_path, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as key:
+                for name, value in (
+                    ("Version", manifest.get("version", "")),
+                    ("Commit", manifest.get("end", "")),
+                    ("UpdatedAt", datetime.now().astimezone().isoformat(timespec="seconds")),
+                    ("UpdatedBy", f"Update Studio package {manifest.get('package_id', '')}"),
+                ):
+                    winreg.SetValueEx(key, name, 0, winreg.REG_SZ, str(value))
+        except OSError:
+            pass
+        return
 
 
 def profile_for(manifest: dict) -> dict:
@@ -973,6 +1036,7 @@ def deploy_update(installation: Path, payload: Path, manifest: dict, progress=No
                 log.add(f"{len(manifest.get('migrations', []))} migrations applied")
         health_check(profile_for(manifest), log)
         write_deployment_metadata(installation, manifest)
+        record_registered_installation(installation, manifest)
         _clear_marker(installation)
         log.add("Deployment successful")
         return backup, log.save()
@@ -1136,7 +1200,8 @@ class UpdaterApp(ctk.CTk):
             self.language = "en"
         self.font_family = register_arabic_font() if self.language == "ar" else "Segoe UI"
         self.payload = payload or resource_path("payload.zip")
-        self.installation_var = tk.StringVar(value=self.profile.get("default_destination", ""))
+        registered = registered_installation(self.profile.get("application", ""))
+        self.installation_var = tk.StringVar(value=str(registered) if registered else self.profile.get("default_destination", ""))
         self.status_var = tk.StringVar(value=self.t("ready"))
         self.title(self.t("title"))
         self.geometry("780x720" if self.language == "ar" else "780x760")
