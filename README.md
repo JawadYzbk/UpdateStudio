@@ -256,6 +256,28 @@ deployment it replaces an existing version value in `.env`. The variable name
 is configurable in Studio and defaults to `APP_VERSION`. The updater does not
 add the variable when absent and restores its old value on rollback.
 
+### Install folder from the registry
+
+An application's own installer can record where it is installed, so the person
+updating does not have to find the folder. The updater looks for the string value
+`InstallPath` under
+
+```text
+HKEY_LOCAL_MACHINE\SOFTWARE\UpdateStudio\Applications\<application name>
+HKEY_CURRENT_USER\SOFTWARE\UpdateStudio\Applications\<application name>
+```
+
+in that order, where `<application name>` is the project's **Application name**
+in Project settings. When the folder exists, the updater opens with it filled in,
+in place of the client's default destination; the person installing can still
+choose another folder. After a successful update the updater writes `Version`,
+`Commit`, `UpdatedAt` and `UpdatedBy` to that same key, when its `InstallPath` is
+the folder it updated and the user may write the key. Clinexa's Windows setup
+creates this key.
+
+Reading the key needs updater version 4, so the first package after this change
+is again a self-contained EXE.
+
 ### Version check
 
 Each package records the commit the client must have for it to apply (the

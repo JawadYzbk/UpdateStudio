@@ -815,5 +815,51 @@ class LaravelDeploymentTest(unittest.TestCase):
         self.assertFalse(migrations_started("   INFO  Nothing to migrate."))
 
 
+
+class RegisteredInstallationTest(unittest.TestCase):
+    """An application's installer can record its folder under SOFTWARE\\UpdateStudio\\Applications."""
+
+    def test_unsafe_or_missing_application_names_are_ignored(self):
+        self.assertIsNone(updater_runtime.registered_installation(""))
+        self.assertIsNone(updater_runtime.registered_installation("..\\Other"))
+        self.assertIsNone(updater_runtime.registered_installation("Other/App"))
+
+    @unittest.skipUnless(os.name == "nt", "the registry exists only on Windows")
+    def test_reads_the_folder_and_records_the_installed_version(self):
+        import uuid
+        import winreg
+        application = f"UpdateStudioTest-{uuid.uuid4().hex}"
+        key_path = rf"{updater_runtime.REGISTRY_APPLICATIONS}\{application}"
+        with tempfile.TemporaryDirectory() as folder:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY) as key:
+                winreg.SetValueEx(key, "InstallPath", 0, winreg.REG_SZ, folder)
+            try:
+                self.assertEqual(updater_runtime.registered_installation(application), Path(folder))
+                manifest = {"profile": {"application": application}, "version": "2.1.0", "end": "e" * 40, "package_id": "pkg"}
+                updater_runtime.record_registered_installation(Path(folder), manifest)
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                    self.assertEqual(winreg.QueryValueEx(key, "Version")[0], "2.1.0")
+                    self.assertEqual(winreg.QueryValueEx(key, "Commit")[0], "e" * 40)
+                other = Path(folder) / "other"
+                other.mkdir()
+                updater_runtime.record_registered_installation(other, {**manifest, "version": "9.9.9"})
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                    self.assertEqual(winreg.QueryValueEx(key, "Version")[0], "2.1.0")
+            finally:
+                winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER, key_path, winreg.KEY_WOW64_64KEY, 0)
+
+    @unittest.skipUnless(os.name == "nt", "the registry exists only on Windows")
+    def test_a_recorded_folder_that_no_longer_exists_is_ignored(self):
+        import uuid
+        import winreg
+        application = f"UpdateStudioTest-{uuid.uuid4().hex}"
+        key_path = rf"{updater_runtime.REGISTRY_APPLICATIONS}\{application}"
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY) as key:
+            winreg.SetValueEx(key, "InstallPath", 0, winreg.REG_SZ, r"C:\does-not-exist\update-studio-test")
+        try:
+            self.assertIsNone(updater_runtime.registered_installation(application))
+        finally:
+            winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER, key_path, winreg.KEY_WOW64_64KEY, 0)
+
 if __name__ == "__main__":
     unittest.main()
